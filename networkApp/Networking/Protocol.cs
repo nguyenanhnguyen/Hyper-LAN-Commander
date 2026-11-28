@@ -6,66 +6,52 @@ using System.Threading.Tasks;
 
 namespace networkApp
 {
-    /// <summary>
-    /// Loại RECORD trên dây (lớp ngoài cùng). Chỉ có 2 loại:
-    /// - Hello  : gói bắt tay DUY NHẤT ở dạng rõ (public key, nonce...)
-    /// - Sealed : mọi thứ còn lại — AES-256-GCM. Loại gói thật (Text, FileChunk...)
-    ///            nằm BÊN TRONG ciphertext, nên kẻ nghe lén không phân biệt được
-    ///            chat với file, ping với chữ ký (giống TLS 1.3 ẩn content-type).
-    /// </summary>
+    /// <summary>Outer record type — the only thing an observer can classify.</summary>
     public enum RecordType : byte
     {
-        Hello = 0x48,   // 'H'
-        Sealed = 0x53,  // 'S'
+        Hello = 0x48,  // 'H' public handshake values
+        Kem = 0x4B,    // 'K' ML-KEM ciphertext (responder → initiator, hybrid suites only)
+        Sealed = 0x53, // 'S' everything else, AES-256-GCM
     }
 
-    /// <summary>
-    /// Loại gói BÊN TRONG record Sealed. Thêm loại mới ở đây khi mở rộng
-    /// mà KHÔNG phải đụng vào logic đóng khung / mã hóa.
-    /// </summary>
+    /// <summary>Inner packet type, carried inside the ciphertext.</summary>
     public enum PacketType : byte
     {
-        Auth = 0x01,     // chữ ký ECDSA lên transcript bắt tay — luôn là gói Sealed đầu tiên
+        Auth = 0x01,
         Text = 0x02,
-        Ping = 0x03,     // heartbeat + đo RTT
+        Ping = 0x03,
         Pong = 0x04,
-        Bye = 0x05,      // đóng phiên êm (graceful) — bên kia biết ngay, không phải chờ timeout
+        Bye = 0x05,
+        KeyUpdate = 0x06,
 
-        // Luồng file CONSENT-FIRST: không byte dữ liệu nào được gửi trước khi bên nhận Accept.
-        FileOffer = 0x10,    // {id, tên, size, contentKey, resume}
-        FileAccept = 0x11,   // {id, offset} — offset>0 = RESUME; gửi lại giữa chừng = yêu cầu tua (resync)
-        FileReject = 0x12,   // [16B id][1B lý do]
-        FileChunk = 0x13,    // [16B id][8B offset][dữ liệu]
-        FileComplete = 0x14, // [16B id][32B SHA-256 toàn file]
-        FileCancel = 0x15,   // hủy giữa chừng (giữ .part để resume)
-        FileResult = 0x16,   // [16B id][1B status] — bên nhận xác nhận đã kiểm SHA-256
+        FileOffer = 0x10,
+        FileAccept = 0x11,
+        FileReject = 0x12,
+        FileChunk = 0x13,
+        FileComplete = 0x14,
+        FileCancel = 0x15,
+        FileResult = 0x16,
 
-        // Đo đường truyền (Tools → Link test): RTT/jitter + thông lượng qua kênh MÃ HÓA thật
-        LinkEcho = 0x20,        // [8B seq][8B t0] → bên kia phản hồi LinkEchoReply y nguyên
+        LinkEcho = 0x20,
         LinkEchoReply = 0x21,
-        LinkProbe = 0x22,       // [16B testId][dữ liệu ngẫu nhiên] — bulk, bên nhận chỉ đếm byte
-        LinkProbeEnd = 0x23,    // [16B testId]
-        LinkProbeResult = 0x24, // [16B testId][8B bytes][8B elapsedMs]
+        LinkProbe = 0x22,
+        LinkProbeEnd = 0x23,
+        LinkProbeResult = 0x24,
     }
 
     /// <summary>
-    /// Giao thức khung nhị phân (length-prefixed framing) trên TCP:
-    ///
-    ///   [1B RecordType][4B LE: độ dài body][body]
-    ///
-    /// TCP là STREAM (không có ranh giới message) nên bên nhận phải biết mỗi
-    /// record dài bao nhiêu. Với record Sealed, 5 byte header này còn được đưa vào
-    /// AAD của AES-GCM → sửa độ dài hay loại record trên đường truyền đều bị phát hiện.
+    /// Framing: [1B RecordType][4B LE body length][body].
+    /// Principles: validate length before allocating; header is AEAD-authenticated (AAD).
     /// </summary>
     public static class Protocol
     {
         public const string Magic = "HLC";
-        public const int Version = 2;
+        public const int Version = 3;
 
         public const int HeaderSize = 5;
         public const int TagSize = 16;
-        public const int MaxHelloSize = 4 * 1024;          // trước khi xác thực: không cho cấp phát lớn
-        public const int MaxRecordSize = 4 * 1024 * 1024;  // chunk 128KB + overhead — 4MB là dư dả
+        public const int MaxHelloSize = 4 * 1024;
+        public const int MaxRecordSize = 4 * 1024 * 1024;
 
         public static void WriteHeader(Span<byte> dst, RecordType type, int bodyLength)
         {
@@ -73,10 +59,6 @@ namespace networkApp
             BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(1, 4), bodyLength);
         }
 
-        /// <summary>
-        /// Đọc đúng 5 byte header. ReadExactlyAsync xử lý "partial read" (TCP có thể
-        /// trả dữ liệu vụn từng mẩu). Ném EndOfStreamException khi bên kia đóng kết nối.
-        /// </summary>
         public static async ValueTask<(RecordType Type, int Length)> ReadHeaderAsync(
             Stream stream, Memory<byte> header, CancellationToken ct)
         {
@@ -84,12 +66,37 @@ namespace networkApp
             var type = (RecordType)header.Span[0];
             int length = BinaryPrimitives.ReadInt32LittleEndian(header.Span.Slice(1, 4));
             if (length < 0 || length > MaxRecordSize)
-                throw new HlcProtocolException($"Kích thước record bất thường: {length}");
+                throw new HlcProtocolException($"Invalid record length: {length}");
             return (type, length);
+        }
+
+        // ---------------- Inner plaintext (TLS 1.3 TLSInnerPlaintext) ----------------
+        //   payload ‖ type ‖ zero padding  — type is the last non-zero byte.
+
+        /// <summary>
+        /// Padded inner-plaintext size. Control traffic is bucketed so chat, pings and
+        /// signals share a few sizes; bulk records are already uniform and stay unpadded.
+        /// </summary>
+        public static int PaddedLength(PacketType type, int payloadLength)
+        {
+            int content = payloadLength + 1;
+            if (type is PacketType.FileChunk or PacketType.LinkProbe) return content;
+            if (content <= 64) return 64;
+            if (content <= 4096) return (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)content);
+            return (content + 4095) / 4096 * 4096;
+        }
+
+        /// <summary>Locates the inner type; returns payload length. Throws on all-zero plaintext.</summary>
+        public static int ParseInner(ReadOnlySpan<byte> plaintext, out PacketType type)
+        {
+            int i = plaintext.LastIndexOfAnyExcept((byte)0);
+            if (i < 0) throw new HlcProtocolException("Empty inner plaintext");
+            type = (PacketType)plaintext[i];
+            return i;
         }
     }
 
-    /// <summary>Bên kia vi phạm giao thức (gói lạ, sai thứ tự, sai kích thước...) → đóng kết nối.</summary>
+    /// <summary>Peer violated the protocol; the connection is closed.</summary>
     public sealed class HlcProtocolException : IOException
     {
         public HlcProtocolException(string message) : base(message) { }

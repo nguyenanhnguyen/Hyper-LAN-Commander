@@ -15,7 +15,6 @@ using System.Threading.Tasks;
 
 namespace networkApp.Security
 {
-    /// <summary>Một dịch vụ mở được tìm thấy + các vấn đề an ninh phát hiện được.</summary>
     public sealed record ServiceFinding(int Port, string Service, Severity Risk, string Banner, List<string> Issues);
 
     public sealed class HostResult
@@ -29,29 +28,23 @@ namespace networkApp.Security
         public bool IsGateway { get; set; }
         public bool PortsScanned { get; set; }
         public List<ServiceFinding> Services { get; } = new();
-
         public Severity MaxRisk => Services.Count == 0 ? Severity.Info : Services.Max(s => s.Risk);
     }
 
     public sealed record ScanProgress(string Phase, int Done, int Total);
 
     /// <summary>
-    /// Kiểm định LAN KHÔNG XÂM NHẬP (giống Fing / Advanced IP Scanner / nmap -sT -sV mức nhẹ):
-    ///
-    ///  1. Ping sweep (ICMP bất đồng bộ, 128 luồng). Kể cả máy CHẶN ping vẫn phải trả lời ARP
-    ///     để nhận gói → OS đã ghi nó vào bảng ARP.
-    ///  2. Đọc bảng ARP → danh sách máy sống thật ở tầng 2 (IP + MAC + hãng sản xuất).
-    ///  3. TCP connect scan các cổng hay bị khai thác + thăm dò dịch vụ:
-    ///       banner (SSH/FTP/SMTP...), HTTP Server header & Basic-auth trên kênh rõ,
-    ///       chứng chỉ TLS (hết hạn, tự ký, giao thức cũ), Redis không mật khẩu (PING → +PONG),
-    ///       nhận diện peer Hyper-LAN qua gói Hello.
-    ///
-    /// Giới hạn an toàn: chỉ dải private/link-local, mặc định /24 quanh IP của mình, tối đa /22.
-    /// Không thử mật khẩu, không gửi payload khai thác.
+    /// Non-intrusive LAN audit (Fing / nmap -sT -sV class):
+    ///   1. ICMP sweep — also forces ARP resolution for hosts that drop ping;
+    ///   2. OS ARP table — authoritative layer-2 inventory (IP, MAC, vendor);
+    ///   3. TCP connect scan of commonly abused ports + service probes
+    ///      (banner, HTTP Basic-over-cleartext, TLS certificate/protocol, SMBv1, Redis auth, Hyper-LAN Hello).
+    /// Principles: private/link-local only, /24 by default (max /22), no credential guessing, no exploit payloads.
     /// </summary>
     public sealed class LanScanner
     {
         public const int MaxHosts = 1024;
+        private static string P(string vi, string en) => Localization.Pick(vi, en);
 
         public static (uint First, uint Last) RangeFor(LocalInterface iface, bool wholeSubnet)
         {
@@ -60,8 +53,7 @@ namespace networkApp.Security
             int effective = prefix >= 24 ? prefix : (wholeSubnet ? Math.Max(prefix, 22) : 24);
             uint mask = effective == 0 ? 0 : uint.MaxValue << (32 - effective);
             uint net = ip & mask, bcast = net | ~mask;
-            if (effective >= 31) return (net, bcast);
-            return (net + 1, bcast - 1);
+            return effective >= 31 ? (net, bcast) : (net + 1, bcast - 1);
         }
 
         public async Task<List<HostResult>> ScanAsync(LocalInterface iface, bool wholeSubnet,
@@ -75,7 +67,7 @@ namespace networkApp.Security
             var hosts = new ConcurrentDictionary<uint, HostResult>();
             IPAddress? gateway = GatewayOf(iface);
 
-            // ---------- Pha 1: ping sweep ----------
+            // ---------- 1. ICMP sweep ----------
             int done = 0;
             var sem = new SemaphoreSlim(128);
             var tasks = new List<Task>();
@@ -90,10 +82,7 @@ namespace networkApp.Security
                         using var ping = new Ping();
                         var reply = await ping.SendPingAsync(Knowledge.FromUInt(addr), 600).ConfigureAwait(false);
                         if (reply.Status == IPStatus.Success)
-                        {
-                            var h = hosts.GetOrAdd(addr, a => new HostResult { Ip = Knowledge.FromUInt(a) });
-                            h.PingMs = (int)reply.RoundtripTime;
-                        }
+                            hosts.GetOrAdd(addr, a => new HostResult { Ip = Knowledge.FromUInt(a) }).PingMs = (int)reply.RoundtripTime;
                     }
                     catch { }
                     finally
@@ -107,19 +96,17 @@ namespace networkApp.Security
             await Task.WhenAll(tasks).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
-            // ---------- Pha 2: bảng ARP (lộ ra cả máy chặn ICMP) ----------
+            // ---------- 2. ARP table ----------
             await Task.Delay(300, ct).ConfigureAwait(false);
             foreach (var e in NetNative.GetArpTable())
             {
                 if (!e.IsUsable || Knowledge.IsMulticastOrBroadcastMac(e.Mac)) continue;
                 uint a = Knowledge.ToUInt(e.Address);
                 if (a < first || a > first + (uint)total - 1) continue;
-                var h = hosts.GetOrAdd(a, x => new HostResult { Ip = Knowledge.FromUInt(x) });
-                h.Mac = e.Mac;
+                hosts.GetOrAdd(a, x => new HostResult { Ip = Knowledge.FromUInt(x) }).Mac = e.Mac;
             }
 
-            uint self = Knowledge.ToUInt(iface.Address);
-            var me = hosts.GetOrAdd(self, x => new HostResult { Ip = iface.Address });
+            var me = hosts.GetOrAdd(Knowledge.ToUInt(iface.Address), _ => new HostResult { Ip = iface.Address });
             me.IsSelf = true;
             me.Mac = SelfMac(iface) ?? me.Mac;
 
@@ -130,7 +117,7 @@ namespace networkApp.Security
                 onHost(h);
             }
 
-            // ---------- Pha 3: reverse DNS + quét cổng + thăm dò dịch vụ ----------
+            // ---------- 3. Reverse DNS, ports, service probes ----------
             var live = hosts.Values.OrderBy(h => Knowledge.ToUInt(h.Ip)).ToList();
             int hostDone = 0;
             progress.Report(new ScanProgress("ports", 0, live.Count));
@@ -158,26 +145,20 @@ namespace networkApp.Security
             return live;
         }
 
-        private static IPAddress? GatewayOf(LocalInterface iface)
+        private static NetworkInterface? Nic(LocalInterface iface)
         {
-            try
-            {
-                var ni = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.Name == iface.Name);
-                return ni?.GetIPProperties().GatewayAddresses
-                         .Select(g => g.Address).FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-            }
+            try { return NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.Name == iface.Name); }
             catch { return null; }
         }
 
+        private static IPAddress? GatewayOf(LocalInterface iface)
+            => Nic(iface)?.GetIPProperties().GatewayAddresses.Select(g => g.Address)
+                          .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+
         private static string? SelfMac(LocalInterface iface)
         {
-            try
-            {
-                var ni = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.Name == iface.Name);
-                byte[]? b = ni?.GetPhysicalAddress().GetAddressBytes();
-                return b is { Length: 6 } ? BitConverter.ToString(b) : null;
-            }
-            catch { return null; }
+            byte[]? b = Nic(iface)?.GetPhysicalAddress().GetAddressBytes();
+            return b is { Length: 6 } ? BitConverter.ToString(b) : null;
         }
 
         private static async Task<string?> ReverseDnsAsync(IPAddress ip, CancellationToken ct)
@@ -186,13 +167,12 @@ namespace networkApp.Security
             {
                 var t = Dns.GetHostEntryAsync(ip);
                 if (await Task.WhenAny(t, Task.Delay(1500, ct)).ConfigureAwait(false) != t) return null;
-                string name = t.Result.HostName;
-                return name == ip.ToString() ? null : name;
+                return t.Result.HostName == ip.ToString() ? null : t.Result.HostName;
             }
             catch { return null; }
         }
 
-        // ==================== QUÉT CỔNG ====================
+        // ==================== Ports & probes ====================
 
         private static async Task ScanPortsAsync(HostResult h, CancellationToken ct)
         {
@@ -201,11 +181,7 @@ namespace networkApp.Security
             await Task.WhenAll(Knowledge.Ports.Select(async p =>
             {
                 await sem.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    var f = await ProbeAsync(h.Ip, p, ct).ConfigureAwait(false);
-                    if (f is not null) found.Add(f);
-                }
+                try { if (await ProbeAsync(h.Ip, p, ct).ConfigureAwait(false) is { } f) found.Add(f); }
                 finally { sem.Release(); }
             })).ConfigureAwait(false);
             lock (h.Services)
@@ -215,7 +191,7 @@ namespace networkApp.Security
             }
         }
 
-        /// <summary>TCP connect (bắt tay 3 bước đầy đủ — không cần raw socket/admin) rồi thăm dò dịch vụ.</summary>
+        /// <summary>Full TCP handshake (no raw sockets / admin), then a protocol-specific, read-mostly probe.</summary>
         internal static async Task<ServiceFinding?> ProbeAsync(IPAddress ip, PortInfo p, CancellationToken ct)
         {
             using var client = new TcpClient(AddressFamily.InterNetwork);
@@ -223,7 +199,7 @@ namespace networkApp.Security
             {
                 cts.CancelAfter(700);
                 try { await client.ConnectAsync(ip, p.Port, cts.Token).ConfigureAwait(false); }
-                catch { return null; } // đóng / bị lọc
+                catch { return null; }
             }
 
             var issues = new List<string>();
@@ -242,6 +218,10 @@ namespace networkApp.Security
                         banner = await ProbeHttpAsync(stream, ip, issues).ConfigureAwait(false);
                         if (issues.Count > 0) risk = Severity.High;
                         break;
+                    case 445:
+                        banner = await ProbeSmb1Async(stream, issues).ConfigureAwait(false);
+                        if (issues.Count > 0) risk = Severity.Critical;
+                        break;
                     case 6379:
                         banner = await ProbeRedisAsync(stream, issues).ConfigureAwait(false);
                         risk = issues.Count > 0 ? Severity.Critical : Severity.Medium;
@@ -253,7 +233,7 @@ namespace networkApp.Security
                         banner = await ReadBannerAsync(stream, 900).ConfigureAwait(false);
                         if (banner.StartsWith("SSH-1.", StringComparison.Ordinal))
                         {
-                            issues.Add(Localization.Pick("SSH phiên bản 1 — đã bị phá, phải nâng cấp", "SSH protocol 1 — broken, upgrade now"));
+                            issues.Add(P("SSH phiên bản 1 — đã bị phá, phải nâng cấp", "SSH protocol 1 — broken, upgrade now"));
                             risk = Severity.Critical;
                         }
                         break;
@@ -267,11 +247,7 @@ namespace networkApp.Security
         {
             var buf = new byte[512];
             using var cts = new CancellationTokenSource(timeoutMs);
-            try
-            {
-                int n = await s.ReadAsync(buf, cts.Token).ConfigureAwait(false);
-                return Printable(buf, n);
-            }
+            try { return Printable(buf, await s.ReadAsync(buf, cts.Token).ConfigureAwait(false)); }
             catch { return ""; }
         }
 
@@ -289,8 +265,7 @@ namespace networkApp.Security
 
         private static async Task<string> ProbeHttpAsync(NetworkStream s, IPAddress ip, List<string> issues)
         {
-            byte[] req = Encoding.ASCII.GetBytes($"HEAD / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: HyperLAN-Audit\r\n\r\n");
-            await s.WriteAsync(req).ConfigureAwait(false);
+            await s.WriteAsync(Encoding.ASCII.GetBytes($"HEAD / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: HyperLAN-Audit\r\n\r\n")).ConfigureAwait(false);
             var buf = new byte[4096];
             int total = 0;
             using var cts = new CancellationTokenSource(1500);
@@ -303,11 +278,10 @@ namespace networkApp.Security
             catch { }
             string head = Encoding.ASCII.GetString(buf, 0, total);
             string status = head.Split('\n').FirstOrDefault()?.Trim() ?? "";
-            string? server = head.Split('\n').Select(l => l.Trim())
-                                 .FirstOrDefault(l => l.StartsWith("Server:", StringComparison.OrdinalIgnoreCase));
+            string? server = head.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("Server:", StringComparison.OrdinalIgnoreCase));
             if (head.Contains("WWW-Authenticate: Basic", StringComparison.OrdinalIgnoreCase))
-                issues.Add(Localization.Pick("Đăng nhập Basic-Auth qua HTTP rõ — mật khẩu chỉ là base64, ai nghe lén cũng đọc được",
-                                             "Basic-Auth login over plain HTTP — password is just base64, readable by any sniffer"));
+                issues.Add(P("Basic-Auth qua HTTP rõ — mật khẩu chỉ là base64, ai nghe lén cũng đọc được",
+                             "Basic-Auth over plain HTTP — the password is base64, readable by any sniffer"));
             return string.Join("  ·  ", new[] { status, server }.Where(x => !string.IsNullOrEmpty(x)));
         }
 
@@ -319,13 +293,13 @@ namespace networkApp.Security
             {
                 if (c is not null) cert = new X509Certificate2(c);
                 errors = e;
-                return true; // KHÔNG tin — chỉ thu thập để phân tích
+                return true; // collect for analysis; nothing is trusted
             });
             using var cts = new CancellationTokenSource(2500);
             await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = ip.ToString(),
-                EnabledSslProtocols = SslProtocols.None, // để OS chọn giao thức tốt nhất hai bên cùng hỗ trợ
+                EnabledSslProtocols = SslProtocols.None,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
             }, cts.Token).ConfigureAwait(false);
 
@@ -340,24 +314,59 @@ namespace networkApp.Security
                 _ => ssl.SslProtocol.ToString(),
             };
             if (proto is "TLS 1.0" or "TLS 1.1")
-                issues.Add(Localization.Pick($"Giao thức lỗi thời {proto} (BEAST/POODLE-era)", $"Obsolete protocol {proto}"));
+                issues.Add(P($"Giao thức lỗi thời {proto}", $"Obsolete protocol {proto}"));
 
             string cipher = "";
             try { cipher = ssl.NegotiatedCipherSuite.ToString(); } catch { }
-
             if (cert is null) return $"{proto} · {cipher}";
-            string subject = cert.GetNameInfo(X509NameType.SimpleName, false);
+
             if (cert.NotAfter < DateTime.Now)
-                issues.Add(Localization.Pick($"Chứng chỉ ĐÃ HẾT HẠN từ {cert.NotAfter:yyyy-MM-dd}", $"Certificate EXPIRED on {cert.NotAfter:yyyy-MM-dd}"));
+                issues.Add(P($"Chứng chỉ ĐÃ HẾT HẠN từ {cert.NotAfter:yyyy-MM-dd}", $"Certificate EXPIRED on {cert.NotAfter:yyyy-MM-dd}"));
             else if (cert.NotAfter < DateTime.Now.AddDays(30))
-                issues.Add(Localization.Pick($"Chứng chỉ sắp hết hạn ({cert.NotAfter:yyyy-MM-dd})", $"Certificate expires soon ({cert.NotAfter:yyyy-MM-dd})"));
+                issues.Add(P($"Chứng chỉ sắp hết hạn ({cert.NotAfter:yyyy-MM-dd})", $"Certificate expires soon ({cert.NotAfter:yyyy-MM-dd})"));
             if (cert.Subject == cert.Issuer)
-                issues.Add(Localization.Pick("Chứng chỉ tự ký — trình duyệt không thể phân biệt với kẻ MITM", "Self-signed certificate — indistinguishable from a MITM to clients"));
+                issues.Add(P("Chứng chỉ tự ký — client không phân biệt được với kẻ MITM", "Self-signed certificate — clients cannot tell it from a MITM"));
             else if (errors.HasFlag(SslPolicyErrors.RemoteCertificateChainErrors))
-                issues.Add(Localization.Pick("Chuỗi chứng chỉ không tin cậy", "Untrusted certificate chain"));
+                issues.Add(P("Chuỗi chứng chỉ không tin cậy", "Untrusted certificate chain"));
             if (cert.PublicKey.Oid.FriendlyName == "RSA" && cert.PublicKey.GetRSAPublicKey()?.KeySize < 2048)
-                issues.Add(Localization.Pick("Khóa RSA < 2048 bit", "RSA key < 2048 bits"));
-            return $"{proto} · {cipher} · CN={subject} · exp {cert.NotAfter:yyyy-MM-dd}";
+                issues.Add(P("Khóa RSA < 2048 bit", "RSA key < 2048 bits"));
+            return $"{proto} · {cipher} · CN={cert.GetNameInfo(X509NameType.SimpleName, false)} · exp {cert.NotAfter:yyyy-MM-dd}";
+        }
+
+        /// <summary>
+        /// nmap smb-protocols technique: offer only the SMB1 dialect "NT LM 0.12".
+        /// A reply starting with \xFF"SMB" means SMBv1 is enabled (EternalBlue class); SMB1-disabled hosts drop the connection.
+        /// </summary>
+        private static async Task<string> ProbeSmb1Async(NetworkStream s, List<string> issues)
+        {
+            byte[] dialects = Encoding.ASCII.GetBytes("\u0002NT LM 0.12\0");
+            var smb = new List<byte>
+            {
+                0xFF, (byte)'S', (byte)'M', (byte)'B', 0x72,       // SMB1 NEGOTIATE
+                0, 0, 0, 0,                                        // status
+                0x18, 0x01, 0x28,                                  // flags, flags2
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                // PID high, signature, reserved
+                0xFF, 0xFF, 0x2F, 0x4B, 0, 0, 0xC5, 0x5E,          // TID, PID, UID, MID
+                0,                                                 // word count
+                (byte)dialects.Length, 0,                          // byte count
+            };
+            smb.AddRange(dialects);
+            byte[] packet = new byte[4 + smb.Count];
+            packet[3] = (byte)smb.Count;                           // NetBIOS session header
+            smb.CopyTo(packet, 4);
+            await s.WriteAsync(packet).ConfigureAwait(false);
+
+            var buf = new byte[64];
+            using var cts = new CancellationTokenSource(1500);
+            int n = 0;
+            try { n = await s.ReadAsync(buf, cts.Token).ConfigureAwait(false); } catch { }
+            if (n >= 8 && buf[4] == 0xFF && buf[5] == 'S' && buf[6] == 'M' && buf[7] == 'B')
+            {
+                issues.Add(P("SMBv1 ĐANG BẬT — lớp lỗ hổng EternalBlue/WannaCry (MS17-010). Gỡ SMB 1.0 ngay.",
+                             "SMBv1 ENABLED — EternalBlue/WannaCry class (MS17-010). Remove SMB 1.0 now."));
+                return "SMBv1 dialect accepted";
+            }
+            return "SMBv1 refused (SMB2/3 only)";
         }
 
         private static async Task<string> ProbeRedisAsync(NetworkStream s, List<string> issues)
@@ -365,12 +374,11 @@ namespace networkApp.Security
             await s.WriteAsync("PING\r\n"u8.ToArray()).ConfigureAwait(false);
             string reply = await ReadBannerAsync(s, 1000).ConfigureAwait(false);
             if (reply.StartsWith("+PONG", StringComparison.Ordinal))
-                issues.Add(Localization.Pick("Redis trả lời lệnh KHÔNG cần mật khẩu — đọc/ghi toàn bộ dữ liệu được",
-                                             "Redis answers commands WITHOUT a password — full read/write access"));
+                issues.Add(P("Redis trả lời KHÔNG cần mật khẩu — đọc/ghi toàn bộ dữ liệu được", "Redis answers WITHOUT a password — full read/write access"));
             return reply;
         }
 
-        /// <summary>Peer Hyper-LAN gửi Hello ngay khi kết nối → đọc được tên + fingerprint (thông tin công khai).</summary>
+        /// <summary>A Hyper-LAN peer sends its public Hello on connect: name + fingerprint.</summary>
         private static async Task<string> ProbeHyperLanAsync(NetworkStream s)
         {
             var header = new byte[Protocol.HeaderSize];
@@ -384,9 +392,12 @@ namespace networkApp.Security
                 var body = new byte[len];
                 await s.ReadExactlyAsync(body, cts.Token).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(body);
-                string name = doc.RootElement.GetProperty("Name").GetString() ?? "?";
-                byte[] id = doc.RootElement.GetProperty("Id").GetBytesFromBase64();
-                return $"Hyper-LAN v{doc.RootElement.GetProperty("V").GetInt32()} · {name} · {CryptoService.ComputeFingerprint(id)}";
+                var r = doc.RootElement;
+                string name = r.GetProperty("Name").GetString() ?? "?";
+                string fp = CryptoService.ComputeFingerprint(r.GetProperty("Id").GetBytesFromBase64());
+                bool pq = r.TryGetProperty("Kex", out var kex) && kex.ValueKind == JsonValueKind.Array &&
+                          kex.EnumerateArray().Any(e => e.GetString() == Handshake.SuiteHybrid);
+                return $"Hyper-LAN v{r.GetProperty("V").GetInt32()} · {name} · {fp}{(pq ? " · PQ-hybrid" : "")}";
             }
             catch { return "Hyper-LAN?"; }
         }

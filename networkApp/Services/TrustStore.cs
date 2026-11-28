@@ -7,16 +7,9 @@ using System.Text.Json;
 namespace networkApp
 {
     /// <summary>
-    /// Danh bạ tin cậy TOFU (Trust On First Use) — lưu bền tại known_peers.json.
-    ///
-    /// Mô hình giống SSH known_hosts / Signal:
-    /// - Lần đầu gặp một danh tính → ghi nhớ (đánh dấu "MỚI" trên UI).
-    /// - Một TÊN MÁY quen nay xuất hiện với fingerprint KHÁC → cảnh báo
-    ///   (máy cài lại app... hoặc kẻ khác đang mạo danh).
-    /// - Người dùng đối chiếu safety number → đánh dấu "Đã xác minh".
-    ///
-    /// Không khóa theo IP: IP đổi do DHCP là chuyện thường, cảnh báo theo IP chỉ gây
-    /// báo động giả — đúng tinh thần "danh tính ≠ địa chỉ".
+    /// Persistent TOFU store (SSH known_hosts / Signal model) in known_peers.json.
+    /// Principles: remember first contact; warn when a known name presents a new key;
+    /// "verified" only via safety-number comparison; never key trust on IP (DHCP churn ≠ attack).
     /// </summary>
     public sealed class TrustStore
     {
@@ -78,7 +71,7 @@ namespace networkApp
             }
         }
 
-        /// <summary>Ghi nhận một phiên đã XÁC THỰC (chữ ký hợp lệ) với danh tính này.</summary>
+        /// <summary>Records an authenticated session (valid handshake signature) with this identity.</summary>
         public Observation Observe(string fingerprint, string name, byte[] publicKey, string? address, int port)
         {
             lock (_lock)

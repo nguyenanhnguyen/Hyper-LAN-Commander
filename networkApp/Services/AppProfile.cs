@@ -6,14 +6,9 @@ using System.Threading;
 namespace networkApp
 {
     /// <summary>
-    /// Hồ sơ chạy của một instance: thư mục dữ liệu (danh tính, danh bạ tin cậy),
-    /// thư mục nhận file, cổng TCP mong muốn và tên hiển thị.
-    ///
-    /// Mở app LẦN THỨ HAI trên cùng máy → tự động dùng hồ sơ "2" với danh tính riêng
-    /// (named mutex phát hiện instance đang chạy). Nhờ vậy demo/test trên 1 máy không cần
-    /// cấu hình gì: hai cửa sổ tự thấy nhau qua discovery và chat/gửi file như hai máy thật.
-    ///
-    /// Biến môi trường (tùy chọn): HLC_PROFILE (ép tên hồ sơ), HLC_PORT (cổng TCP), HLC_NAME (tên hiển thị).
+    /// Per-instance profile: data dir (identity, trust store, policy), download dir, TCP port, display name.
+    /// A second instance on the same machine gets its own profile automatically (named mutex),
+    /// so two windows behave like two machines. Overrides: HLC_PROFILE, HLC_PORT, HLC_NAME, HLC_NO_TPM.
     /// </summary>
     public sealed class AppProfile : IDisposable
     {
@@ -78,7 +73,7 @@ namespace networkApp
             }
             catch (AbandonedMutexException)
             {
-                return m; // instance trước bị crash — mutex thuộc về ta
+                return m; // previous instance crashed: the mutex is ours
             }
             m.Dispose();
             return null;

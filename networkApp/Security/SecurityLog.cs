@@ -6,17 +6,14 @@ namespace networkApp.Security
 {
     public enum SecurityCategory { Protocol, Arp, Network, Lan, Device, Identity }
 
-    /// <summary>Một sự kiện an ninh (giống một dòng trong SIEM).</summary>
+    /// <summary>A security event (one SIEM-style log line).</summary>
     public sealed record SecurityEvent(DateTime Time, Severity Severity, SecurityCategory Category, string Title, string Detail)
     {
         public string TimeText => Time.ToString("HH:mm:ss");
         public string SeverityText => Knowledge.SeverityLabel(Severity);
     }
 
-    /// <summary>
-    /// Nhật ký sự kiện an ninh tập trung: phát hiện ARP spoofing, gói bị sửa, chữ ký sai,
-    /// danh tính đổi, cổng nguy hiểm... Thread-safe; UI nghe sự kiện Added.
-    /// </summary>
+    /// <summary>Central, thread-safe security event log. Principle: deduplicate persistent conditions, never drop new ones.</summary>
     public sealed class SecurityLog
     {
         private readonly List<SecurityEvent> _events = new();
@@ -25,10 +22,7 @@ namespace networkApp.Security
 
         public event Action<SecurityEvent>? Added;
 
-        /// <summary>
-        /// Ghi sự kiện. Cùng <paramref name="dedupeKey"/> trong <paramref name="dedupeWindow"/> (mặc định 10 phút)
-        /// chỉ ghi một lần — tình trạng kéo dài không làm ngập nhật ký.
-        /// </summary>
+        /// <summary>Adds an event; the same <paramref name="dedupeKey"/> is logged once per <paramref name="dedupeWindow"/> (default 10 min).</summary>
         public void Add(Severity sev, SecurityCategory cat, string title, string detail, string? dedupeKey = null,
                         TimeSpan? dedupeWindow = null)
         {

@@ -15,7 +15,7 @@ using System.Threading.Tasks;
 
 namespace networkApp
 {
-    /// <summary>Thông tin một phiên đã XÁC THỰC với một peer.</summary>
+    /// <summary>An authenticated session with a peer.</summary>
     public sealed record PeerSessionInfo(
         string Fingerprint,
         string Name,
@@ -24,49 +24,52 @@ namespace networkApp
         int ListenPort,
         string SessionId,
         bool IsInitiator,
-        Guid Instance)
+        Guid Instance,
+        string Suite)
     {
         public IPEndPoint ListenEndPoint => new(RemoteEndPoint.Address, ListenPort);
+        public bool PostQuantum => Suite == Handshake.SuiteHybrid;
     }
 
-    /// <summary>Một sự kiện ở tầng dây cho Protocol Inspector.</summary>
+    /// <summary>Wire-level event for the Protocol Inspector.</summary>
     public sealed record FrameTrace(
         DateTime Time,
         long ConnectionId,
         string Peer,
         bool Outgoing,
-        string Kind,          // "Hello" / "Sealed" / "KEY" / "AUTH" / "CLOSE"
-        PacketType? Inner,    // loại gói thật (chỉ người trong cuộc biết)
+        string Kind,          // Hello · KEM · Sealed · KEY · AUTH · KEYUPD · CLOSE
+        PacketType? Inner,
         int WireBytes,
-        ulong? Sequence,      // nonce counter của AES-GCM
-        string CipherHex,     // 16 byte đầu trên dây — đúng thứ kẻ nghe lén nhìn thấy
+        ulong? Sequence,
+        string CipherHex,     // first bytes on the wire — exactly what an eavesdropper sees
         string Note,
-        int Aggregated = 1);  // >1: gộp nhiều FileChunk để không ngập UI
+        int Aggregated = 1);
 
-    public enum CloseReason { Closed, PeerLeft, Timeout, NetworkError, Tampered, ProtocolError, AuthFailed, Replaced, SelfConnection, Shutdown, IdentityMismatch }
+    public enum CloseReason
+    {
+        Closed, PeerLeft, Timeout, NetworkError, Tampered, ProtocolError, AuthFailed,
+        Replaced, SelfConnection, Shutdown, IdentityMismatch, Policy,
+    }
 
-    /// <summary>Không có/mất đường tới peer. Là IOException → tầng trên coi là lỗi mạng tạm thời.</summary>
+    /// <summary>No usable path to the peer. <see cref="NotSent"/> = frame never reached the wire (safe to retry).</summary>
     public sealed class PeerUnavailableException : IOException
     {
         public CloseReason Reason { get; }
-        /// <summary>true = gói CHƯA hề được ghi xuống socket (bị rút khỏi hàng đợi khi kết nối đóng) → gửi lại an toàn.</summary>
         public bool NotSent { get; init; }
         public PeerUnavailableException(string message, CloseReason reason = CloseReason.NetworkError)
             : base(message) => Reason = reason;
     }
 
     /// <summary>
-    /// TCP messaging đa kết nối, MÃ HÓA ĐẦU-CUỐI, định danh theo DANH TÍNH (fingerprint).
+    /// Identity-keyed, end-to-end encrypted TCP transport.
     ///
-    /// • Peer được gọi bằng fingerprint, không phải ip:port. Peer đổi IP (DHCP, đổi Wi-Fi)
-    ///   vẫn là cùng một người: lịch sử chat và transfer đang dở đi theo danh tính.
-    /// • "Sổ địa chỉ" mỗi peer (từ discovery + phiên trước) → tự kết nối lại khi cần gửi.
-    ///   Có nhiều địa chỉ thì đua kết nối song song kiểu Happy Eyeballs (RFC 8305).
-    /// • Mỗi kết nối có MỘT writer loop với 2 hàng đợi ưu tiên: điều khiển (chat, ping,
-    ///   offer...) luôn chen trước dữ liệu khối (chunk file) — chat vẫn tức thì khi đang
-    ///   đẩy file GB, giống stream priority của HTTP/2. Hàng bulk có giới hạn → backpressure.
-    /// • Heartbeat 3s + TCP keepalive: peer rút dây mạng bị phát hiện trong ~12s thay vì treo vô hạn.
-    /// • Hai bên kết nối cho nhau CÙNG LÚC → quy tắc tie-break tất định giữ đúng 1 kết nối.
+    /// Principles:
+    ///  • Peers are addressed by key fingerprint; addresses are hints (endpoint book + Happy Eyeballs, RFC 8305).
+    ///  • One writer per connection, two priority queues: control traffic overtakes bulk (HTTP/2-style).
+    ///  • Bounded bulk queue = end-to-end backpressure; handlers are awaited by the reader.
+    ///  • Liveness: 3 s heartbeat + TCP keepalive; silence > 12 s closes the connection.
+    ///  • Deterministic tie-break keeps exactly one connection per peer.
+    ///  • Fail closed: any authentication, ordering or framing error terminates the connection.
     /// </summary>
     public sealed class MessagingService : IDisposable
     {
@@ -79,43 +82,63 @@ namespace networkApp
         private const int DeadAfterMs = 12000;
         private const int BulkQueueDepth = 8;
         private const int MaxConnections = 64;
+        private const int MaxPendingPerIp = 16;
         private const int MaxTextBytes = 64 * 1024;
 
         private readonly CryptoService _crypto;
         private readonly string _localName;
         private readonly int _preferredPort;
+        private readonly IPAddress? _bindAddress;
         private TcpListener? _listener;
         private readonly CancellationTokenSource _cts = new();
 
         private readonly object _sessionLock = new();
-        private readonly Dictionary<string, Connection> _sessions = new();      // fp → kết nối đang dùng
-        private readonly ConcurrentDictionary<long, Connection> _all = new();   // mọi kết nối (kể cả đang bắt tay)
+        private readonly Dictionary<string, Connection> _sessions = new();
+        private readonly ConcurrentDictionary<long, Connection> _all = new();
         private readonly ConcurrentDictionary<string, EndpointBook> _books = new();
         private readonly object _dialLock = new();
         private readonly Dictionary<string, Task<Connection>> _dialing = new();
-        private long _nextConnId;
-        private long _bytesSent, _bytesReceived;
+        private readonly ConcurrentDictionary<PacketType, FrameHandlerFn> _handlers = new();
+        private long _nextConnId, _bytesSent, _bytesReceived, _rejected, _refused;
 
         public Guid InstanceId { get; } = Guid.NewGuid();
         public int ListenPort { get; private set; }
         public string LocalFingerprint => _crypto.Fingerprint;
         public long BytesSent => Interlocked.Read(ref _bytesSent);
         public long BytesReceived => Interlocked.Read(ref _bytesReceived);
+        public long RejectedConnections => Interlocked.Read(ref _rejected);
+        public long RefusedConnections => Interlocked.Read(ref _refused);
         public int SessionCount { get { lock (_sessionLock) return _sessions.Count; } }
 
-        // ---------- Events (bắn trên thread nền — UI tự marshal) ----------
+        // ---------- Policy ----------
+        public static bool PostQuantumAvailable => MlKem768.IsSupported;
+        /// <summary>Offer/accept the hybrid ML-KEM suite (on by default when the OS supports it).</summary>
+        public bool AllowPostQuantum { get; set; } = true;
+        /// <summary>Refuse classical-only sessions.</summary>
+        public bool RequirePostQuantum { get; set; }
+        /// <summary>Zero-trust admission: return false to refuse an authenticated identity.</summary>
+        public Func<string, bool>? IdentityFilter { get; set; }
+        /// <summary>Rotate traffic keys after this many bytes or <see cref="KeyUpdateInterval"/>.</summary>
+        internal long KeyUpdateBytes { get; set; } = 64L << 20;
+        internal TimeSpan KeyUpdateInterval { get; set; } = TimeSpan.FromMinutes(10);
+        /// <summary>Attack Lab only: observe the classical ECDH secret (simulated quantum adversary).</summary>
+        internal Action<byte[]>? LabEcdhTap { get; set; }
+
+        // ---------- Events (raised on background threads) ----------
         public event Action<PeerSessionInfo>? SessionEstablished;
-        public event Action<string, CloseReason>? SessionLost;              // fp, lý do
-        public event Action<string, int>? RttUpdated;                       // fp, ms
-        public event Action<string, string>? TextReceived;                  // fp, text
-        public event Action<string, CloseReason, string>? ConnectionRejected; // endpoint, lý do, chi tiết
+        public event Action<string, CloseReason>? SessionLost;
+        public event Action<string, int>? RttUpdated;
+        public event Action<string, string>? TextReceived;
+        public event Action<string, CloseReason, string>? ConnectionRejected; // endpoint, reason, detail
 
-        /// <summary>Handler theo loại gói (file, link-test...). Được AWAIT trong vòng đọc → tự tạo
-        /// backpressure. Payload chỉ hợp lệ trong lúc gọi (buffer được tái sử dụng).
-        /// KHÔNG được await việc GỬI bên trong handler (dùng fire-and-forget) để tránh deadlock.</summary>
+        public bool TraceEnabled { get; set; }
+        public event Action<FrameTrace>? FrameTraced;
+
+        /// <summary>
+        /// Handler for application packet types. Awaited by the reader (backpressure); the payload
+        /// is only valid during the call. Never await a send inside a handler (fire-and-forget).
+        /// </summary>
         public delegate ValueTask FrameHandlerFn(string fingerprint, PacketType type, ReadOnlyMemory<byte> payload);
-
-        private readonly ConcurrentDictionary<PacketType, FrameHandlerFn> _handlers = new();
 
         public void RegisterHandler(FrameHandlerFn handler, params PacketType[] types)
         {
@@ -127,14 +150,7 @@ namespace networkApp
             foreach (var t in types) _handlers.TryRemove(t, out _);
         }
 
-        // ---------- Protocol Inspector ----------
-        /// <summary>Bật để nhận FrameTraced cho từng record (tốn chút CPU — chỉ bật khi Inspector mở).</summary>
-        public bool TraceEnabled { get; set; }
-        public event Action<FrameTrace>? FrameTraced;
-
-        private readonly IPAddress? _bindAddress;
-
-        /// <param name="bindAddress">null = mọi card mạng (dual-stack). Attack Lab dùng 127.0.0.1 để không lộ ra LAN.</param>
+        /// <param name="bindAddress">null = all interfaces (dual-stack); loopback for isolated labs/tests.</param>
         public MessagingService(CryptoService crypto, string localName, int preferredPort = DefaultPort,
                                 IPAddress? bindAddress = null)
         {
@@ -145,7 +161,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  LISTENER
+        //  Listener & admission control
         // =====================================================================
 
         public void Start()
@@ -155,10 +171,7 @@ namespace networkApp
             _ = Task.Run(AcceptLoopAsync);
         }
 
-        /// <summary>
-        /// Socket dual-stack (IPv6 + IPv4-mapped) nếu hệ thống hỗ trợ. Cổng bị chiếm
-        /// (instance khác đang chạy) → thử các cổng kế tiếp; discovery sẽ quảng bá cổng THẬT.
-        /// </summary>
+        /// <summary>Dual-stack when possible; falls back to the next free port (discovery advertises the real one).</summary>
         private static TcpListener CreateListener(int preferred, IPAddress? bind, out int actualPort)
         {
             var candidates = (preferred == 0 ? Enumerable.Empty<int>() : Enumerable.Range(preferred, 12))
@@ -179,13 +192,10 @@ namespace networkApp
                         actualPort = ((IPEndPoint)l.LocalEndpoint).Port;
                         return l;
                     }
-                    catch (SocketException)
-                    {
-                        l?.Stop();
-                    }
+                    catch (SocketException) { l?.Stop(); }
                 }
             }
-            throw new IOException("Không mở được cổng TCP nào để lắng nghe");
+            throw new IOException("No TCP port available");
         }
 
         private async Task AcceptLoopAsync()
@@ -197,8 +207,8 @@ namespace networkApp
                     TcpClient client = await _listener!.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
                     if (!AdmitConnection(client))
                     {
-                        Interlocked.Increment(ref _refusedFlood);
-                        client.Client.LingerState = new LingerOption(true, 0); // RST ngay, không giữ TIME_WAIT
+                        Interlocked.Increment(ref _refused);
+                        client.Client.LingerState = new LingerOption(true, 0); // RST, no TIME_WAIT
                         client.Dispose();
                         continue;
                     }
@@ -208,34 +218,33 @@ namespace networkApp
                 catch (ObjectDisposedException) { break; }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"[TCP accept] {ex.Message}");
+                    System.Diagnostics.Debug.WriteLine($"[accept] {ex.Message}");
                     try { await Task.Delay(200, _cts.Token).ConfigureAwait(false); } catch { break; }
                 }
             }
         }
 
-        private const int MaxPendingPerIp = 16;
-        private long _refusedFlood;
-        /// <summary>Số kết nối bị từ chối ngay ở cửa (flood / quá hạn mức mỗi IP).</summary>
-        public long RefusedConnections => Interlocked.Read(ref _refusedFlood);
-
         /// <summary>
-        /// Kiểm soát cửa vào (chống connection-flood / slowloris):
-        ///  • tổng tối đa 64 kết nối;
-        ///  • mỗi IP tối đa 16 kết nối CHƯA xác thực — một máy tấn công không thể chiếm hết chỗ
-        ///    và khóa người dùng hợp lệ ở máy khác. Kết nối chưa bắt tay xong bị đá sau 6s.
+        /// Admission control before any cryptographic work (each handshake costs an identity signature,
+        /// ~90 ms on a TPM): 64 connections total, 32 unauthenticated overall, 16 per source IP,
+        /// and at most 30 new handshakes per source IP per 10 s.
         /// </summary>
         private bool AdmitConnection(TcpClient client)
         {
             if (_all.Count >= MaxConnections) return false;
             if (client.Client.RemoteEndPoint is not IPEndPoint rep) return false;
             var ip = Normalize(rep).Address;
-            int pending = _all.Values.Count(c => !c.Authenticated.Task.IsCompleted && c.Remote.Address.Equals(ip));
-            return pending < MaxPendingPerIp;
+            var pendingAll = _all.Values.Where(c => !c.Authenticated.Task.IsCompleted).ToList();
+            if (pendingAll.Count >= MaxPendingTotal) return false;
+            if (pendingAll.Count(c => c.Remote.Address.Equals(ip)) >= MaxPendingPerIp) return false;
+            return _handshakeRate.TryAcquire(ip);
         }
 
+        private readonly RateLimiter _handshakeRate = new(30, TimeSpan.FromSeconds(10));
+        private const int MaxPendingTotal = 32;
+
         // =====================================================================
-        //  SỔ ĐỊA CHỈ (fingerprint → các endpoint đã biết)
+        //  Endpoint book (fingerprint → known addresses)
         // =====================================================================
 
         private sealed class EndpointBook
@@ -255,7 +264,6 @@ namespace networkApp
             }
         }
 
-        /// <summary>Thêm một đường tới peer (từ discovery, từ phiên cũ, từ danh bạ).</summary>
         public void AddEndpoint(string fingerprint, IPEndPoint endpoint)
         {
             if (fingerprint == _crypto.Fingerprint) return;
@@ -263,9 +271,7 @@ namespace networkApp
         }
 
         public bool IsConnected(string fingerprint) => GetActive(fingerprint) is not null;
-
         public PeerSessionInfo? GetSession(string fingerprint) => GetActive(fingerprint)?.Info;
-
         public int GetRtt(string fingerprint) => GetActive(fingerprint)?.RttMs ?? -1;
 
         private Connection? GetActive(string fp)
@@ -275,18 +281,17 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  API GỬI
+        //  Send API
         // =====================================================================
 
         public Task SendTextAsync(string fingerprint, string text, CancellationToken ct = default)
         {
             byte[] data = Encoding.UTF8.GetBytes(text);
-            if (data.Length > MaxTextBytes) throw new ArgumentException("Tin nhắn quá dài");
+            if (data.Length > MaxTextBytes) throw new ArgumentException("Message too long");
             return SendAsync(fingerprint, PacketType.Text, data, ct);
         }
 
-        /// <summary>Gửi gói ĐIỀU KHIỂN (ưu tiên cao). Hoàn tất khi gói đã được ghi xuống socket.
-        /// Tự kết nối (lại) nếu chưa có phiên.</summary>
+        /// <summary>High-priority send; completes once written to the socket. Dials if needed.</summary>
         public async Task SendAsync(string fingerprint, PacketType type, ReadOnlyMemory<byte> payload,
                                     CancellationToken ct = default)
         {
@@ -297,8 +302,8 @@ namespace networkApp
                 var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (!TryEnqueueHigh(conn, new OutFrame(type, copy, 0, copy.Length, false, done)))
                 {
-                    if (attempt < 3) continue; // phiên vừa bị thay thế → lấy phiên mới
-                    throw new PeerUnavailableException("Phiên đã đóng");
+                    if (attempt < 3) continue;
+                    throw new PeerUnavailableException("Session closed");
                 }
                 try
                 {
@@ -307,17 +312,12 @@ namespace networkApp
                 }
                 catch (PeerUnavailableException ex) when (ex.NotSent && attempt < 3 && !ct.IsCancellationRequested)
                 {
-                    // Kết nối bị thay (tie-break) / đóng ngay khi gói còn trong hàng đợi — gói chưa lên dây
-                    // nên gửi lại qua phiên mới KHÔNG gây trùng lặp.
+                    // Never reached the wire (connection replaced) → resend without duplication.
                 }
             }
         }
 
-        /// <summary>
-        /// Gửi gói DỮ LIỆU KHỐI (chunk file). NHẬN QUYỀN SỞ HỮU <paramref name="pooledBuffer"/>
-        /// (thuê từ ArrayPool) — writer loop trả lại pool sau khi ghi. Chờ khi hàng bulk đầy
-        /// (backpressure) nên bên gửi không bao giờ đọc file nhanh hơn mạng chuyển được.
-        /// </summary>
+        /// <summary>Bulk send. Takes ownership of <paramref name="pooledBuffer"/> (ArrayPool); waits when the queue is full.</summary>
         public async ValueTask SendBulkAsync(string fingerprint, PacketType type, byte[] pooledBuffer, int count,
                                              CancellationToken ct = default)
         {
@@ -328,13 +328,12 @@ namespace networkApp
                 {
                     Connection conn = await GetSessionAsync(fingerprint, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
-                    if (await TryEnqueueBulkAsync(conn, new OutFrame(type, pooledBuffer, 0, count, true, null))
-                            .ConfigureAwait(false))
+                    if (await TryEnqueueBulkAsync(conn, new OutFrame(type, pooledBuffer, 0, count, true, null)).ConfigureAwait(false))
                     {
                         owned = false;
                         return;
                     }
-                    if (attempt >= 3) throw new PeerUnavailableException("Phiên đã đóng");
+                    if (attempt >= 3) throw new PeerUnavailableException("Session closed");
                 }
             }
             finally
@@ -343,7 +342,6 @@ namespace networkApp
             }
         }
 
-        /// <summary>Kết nối thủ công tới host:port. Trả về phiên đã xác thực.</summary>
         public async Task<PeerSessionInfo> ConnectAsync(string host, int port, CancellationToken ct = default)
         {
             IPAddress[] addrs = IPAddress.TryParse(host, out IPAddress? ip)
@@ -352,7 +350,7 @@ namespace networkApp
             var eps = addrs.Where(a => a.AddressFamily == AddressFamily.InterNetwork ||
                                        (a.AddressFamily == AddressFamily.InterNetworkV6 && Socket.OSSupportsIPv6))
                            .Select(a => new IPEndPoint(a, port)).ToList();
-            if (eps.Count == 0) throw new PeerUnavailableException($"Không phân giải được {host}");
+            if (eps.Count == 0) throw new PeerUnavailableException($"Cannot resolve {host}");
 
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
             TcpClient client = await RaceConnectAsync(eps, linked.Token).ConfigureAwait(false);
@@ -361,20 +359,18 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  QUAY SỐ (dial) — single-flight + Happy Eyeballs
+        //  Dialing — single-flight per peer, Happy Eyeballs across addresses
         // =====================================================================
 
         private async Task<Connection> GetSessionAsync(string fp, CancellationToken ct)
         {
             if (GetActive(fp) is { } active) return active;
-
             Task<Connection> dial;
             lock (_dialLock)
             {
                 if (!_dialing.TryGetValue(fp, out dial!))
                 {
-                    // Task.Run: đảm bảo task được đăng ký vào _dialing TRƯỚC khi có thể hoàn tất
-                    dial = Task.Run(() => DialAsync(fp));
+                    dial = Task.Run(() => DialAsync(fp)); // registered before it can complete
                     _dialing[fp] = dial;
                 }
             }
@@ -385,11 +381,10 @@ namespace networkApp
         {
             try
             {
-                if (GetActive(fp) is { } active) return active; // phiên vừa được bên kia mở tới
+                if (GetActive(fp) is { } active) return active;
 
                 var book = _books.TryGetValue(fp, out var b) ? b.Snapshot() : new List<IPEndPoint>();
-                if (book.Count == 0)
-                    throw new PeerUnavailableException("Chưa biết địa chỉ của peer này (offline?)");
+                if (book.Count == 0) throw new PeerUnavailableException("No known address for this peer");
 
                 var remaining = book.ToList();
                 string? mismatch = null;
@@ -401,27 +396,23 @@ namespace networkApp
 
                     Connection conn = StartConnection(client, isInitiator: true);
                     PeerSessionInfo info;
-                    try
-                    {
-                        info = await conn.Authenticated.Task.WaitAsync(HandshakeTimeout, _cts.Token)
-                                         .ConfigureAwait(false);
-                    }
+                    try { info = await conn.Authenticated.Task.WaitAsync(HandshakeTimeout, _cts.Token).ConfigureAwait(false); }
                     catch (Exception) when (remaining.Count > 0) { continue; }
 
                     if (info.Fingerprint != fp)
                     {
-                        // Địa chỉ này giờ là của một danh tính KHÁC (IP bị tái cấp phát, ARP/DNS spoofing,
-                        // gói discovery giả mạo) — KHÔNG gửi gì cho nó. Phiên kia vẫn hợp lệ với danh tính của nó.
+                        // The address answered with another identity (reassigned IP, ARP/DNS spoofing): send nothing.
                         if (_books.TryGetValue(fp, out var bk)) bk.Remove(ep);
                         mismatch = $"{ep} = {info.Fingerprint} ({info.Name}), expected {fp}";
-                        Raise(() => ConnectionRejected?.Invoke(ep.ToString(), CloseReason.IdentityMismatch, mismatch));
+                        string detail = mismatch;
+                        Raise(() => ConnectionRejected?.Invoke(ep.ToString(), CloseReason.IdentityMismatch, detail));
                         continue;
                     }
                     return GetActive(fp) ?? conn;
                 }
                 throw mismatch is not null
-                    ? new PeerUnavailableException("Danh tính không khớp: " + mismatch, CloseReason.IdentityMismatch)
-                    : new PeerUnavailableException("Không địa chỉ nào của peer phản hồi");
+                    ? new PeerUnavailableException("Identity mismatch: " + mismatch, CloseReason.IdentityMismatch)
+                    : new PeerUnavailableException("No address of this peer responded");
             }
             finally
             {
@@ -429,17 +420,12 @@ namespace networkApp
             }
         }
 
-        /// <summary>
-        /// Happy Eyeballs (RFC 8305): thử endpoint đầu tiên, cứ mỗi 250ms chưa xong lại mở
-        /// thêm một hướng song song. Ai bắt tay TCP xong trước thắng, các hướng khác bị hủy.
-        /// Peer có cả Wi-Fi lẫn Ethernet (hoặc một IP đã chết) vẫn kết nối gần như tức thì.
-        /// </summary>
+        /// <summary>RFC 8305: start the next attempt every 250 ms; first TCP handshake wins, others are cancelled.</summary>
         private static async Task<TcpClient> RaceConnectAsync(IReadOnlyList<IPEndPoint> endpoints, CancellationToken ct)
         {
             using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var attempts = new List<Task<TcpClient>>();
             Exception? last = null;
-
             for (int i = 0; i < endpoints.Count; i++)
                 attempts.Add(AttemptAsync(endpoints[i], HappyEyeballsDelay * i, race.Token));
 
@@ -451,14 +437,13 @@ namespace networkApp
                 {
                     race.Cancel();
                     foreach (var loser in attempts)
-                        _ = loser.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); },
-                                               TaskScheduler.Default);
+                        _ = loser.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); }, TaskScheduler.Default);
                     return done.Result;
                 }
                 last = done.Exception?.InnerException ?? last;
             }
             ct.ThrowIfCancellationRequested();
-            throw new PeerUnavailableException($"Không kết nối được: {last?.Message}");
+            throw new PeerUnavailableException($"Connection failed: {last?.Message}");
         }
 
         private static async Task<TcpClient> AttemptAsync(IPEndPoint ep, TimeSpan delay, CancellationToken ct)
@@ -480,7 +465,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  KẾT NỐI
+        //  Connection
         // =====================================================================
 
         private readonly record struct OutFrame(PacketType Type, byte[] Buffer, int Offset, int Count,
@@ -495,13 +480,13 @@ namespace networkApp
             public required IPEndPoint Remote { get; init; }
             public required byte[] MyHello { get; init; }
             public required ECDiffieHellman Ephemeral { get; init; }
+            public MlKem768? Kem;              // initiator's ephemeral decapsulation key
+            public byte[]? KemCiphertextOut;   // responder → initiator
 
             public readonly CancellationTokenSource Cts = new();
             public readonly TaskCompletionSource KeysReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            public readonly TaskCompletionSource<PeerSessionInfo> Authenticated =
-                new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource<PeerSessionInfo> Authenticated = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            // Hàng đợi ưu tiên 2 mức: _items đếm tổng số gói, _bulkSlots giới hạn hàng bulk
             public readonly ConcurrentQueue<OutFrame> High = new();
             public readonly ConcurrentQueue<OutFrame> Bulk = new();
             public readonly SemaphoreSlim Items = new(0);
@@ -511,17 +496,20 @@ namespace networkApp
             public byte[]? Transcript;
             public HelloMsg? PeerHello;
             public string? Fingerprint;
+            public string Suite = Handshake.SuiteClassical;
             public PeerSessionInfo? Info;
             public Task? WriterTask;
 
             public long LastRxTick = Environment.TickCount64;
+            public long TxSinceUpdate;
+            public long LastKeyUpdateTick = Environment.TickCount64;
             public volatile int RttMs = -1;
-            // Inspector: gộp record dữ liệu khối (mỗi chiều một bộ đếm, chỉ 1 thread chạm vào)
-            public int TxAgg, RxAgg;
-            public long TxAggBytes, RxAggBytes, TxAggTick, RxAggTick;
-            public volatile bool Draining;   // đang đóng êm: không nhận gói mới
+            public volatile bool Draining;
             public int ClosedFlag;
             public CloseReason Reason = CloseReason.Closed;
+
+            public int TxAgg, RxAgg;
+            public long TxAggBytes, RxAggBytes, TxAggTick, RxAggTick;
 
             public bool IsClosed => Volatile.Read(ref ClosedFlag) == 1;
             public bool AcceptsWrites => !IsClosed && !Draining && Authenticated.Task.IsCompletedSuccessfully;
@@ -531,9 +519,10 @@ namespace networkApp
         {
             ConfigureSocket(client.Client);
             var eph = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+            MlKem768? kem = isInitiator && AllowPostQuantum && MlKem768.IsSupported ? MlKem768.Generate() : null;
             var hello = new HelloMsg(Protocol.Magic, Protocol.Version, _crypto.PublicKey,
                 eph.ExportSubjectPublicKeyInfo(), RandomNumberGenerator.GetBytes(Handshake.NonceSize),
-                _localName, ListenPort, InstanceId);
+                _localName, ListenPort, InstanceId, Handshake.LocalSuites(AllowPostQuantum), kem?.ExportEncapsulationKey());
 
             var conn = new Connection
             {
@@ -544,6 +533,7 @@ namespace networkApp
                 Remote = Normalize((IPEndPoint)client.Client.RemoteEndPoint!),
                 MyHello = JsonSerializer.SerializeToUtf8Bytes(hello),
                 Ephemeral = eph,
+                Kem = kem,
             };
             _all[conn.Id] = conn;
             _ = conn.Authenticated.Task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
@@ -556,22 +546,21 @@ namespace networkApp
 
         private static void ConfigureSocket(Socket s)
         {
-            s.NoDelay = true; // tắt Nagle: chat/ping không bị gom chờ 200ms
+            s.NoDelay = true;
             try
             {
-                // TCP keepalive ở tầng OS: phát hiện peer biến mất cả khi app không gửi gì
                 s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
                 s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 3);
                 s.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
             }
-            catch (SocketException) { /* OS cũ — heartbeat tầng app vẫn lo được */ }
+            catch (SocketException) { }
         }
 
         private static IPEndPoint Normalize(IPEndPoint ep)
             => ep.Address.IsIPv4MappedToIPv6 ? new IPEndPoint(ep.Address.MapToIPv4(), ep.Port) : ep;
 
-        // ---------------- Hàng đợi ----------------
+        // ---------------- Queues ----------------
 
         private static bool TryEnqueueHigh(Connection c, OutFrame f, bool allowBeforeAuth = false)
         {
@@ -579,7 +568,7 @@ namespace networkApp
                 return false;
             c.High.Enqueue(f);
             c.Items.Release();
-            if (c.IsClosed) DrainQueues(c); // đóng đúng lúc vừa enqueue → không để gói nào treo
+            if (c.IsClosed) DrainQueues(c); // closed concurrently: never leave a frame pending
             return true;
         }
 
@@ -597,7 +586,7 @@ namespace networkApp
 
         private static void DrainQueues(Connection c)
         {
-            var ex = new PeerUnavailableException("Kết nối đã đóng", c.Reason) { NotSent = true };
+            var ex = new PeerUnavailableException("Connection closed", c.Reason) { NotSent = true };
             while (c.High.TryDequeue(out var f)) Fail(f, ex);
             while (c.Bulk.TryDequeue(out var f)) Fail(f, ex);
 
@@ -608,14 +597,14 @@ namespace networkApp
             }
         }
 
-        // ---------------- Writer loop ----------------
+        // ---------------- Writer ----------------
 
         private async Task WriterLoopAsync(Connection c)
         {
             CancellationToken ct = c.Cts.Token;
             try
             {
-                // 1) Hello dạng rõ — gửi ngay, KHÔNG chờ bên kia (bắt tay song song, 1-RTT)
+                // Hello goes out immediately: both sides send concurrently (1-RTT).
                 byte[] hello = new byte[Protocol.HeaderSize + c.MyHello.Length];
                 Protocol.WriteHeader(hello, RecordType.Hello, c.MyHello.Length);
                 c.MyHello.CopyTo(hello, Protocol.HeaderSize);
@@ -623,11 +612,22 @@ namespace networkApp
                 Interlocked.Add(ref _bytesSent, hello.Length);
                 if (TraceEnabled)
                     Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), true, "Hello", null, hello.Length, null,
-                        Convert.ToHexString(c.MyHello, 0, Math.Min(16, c.MyHello.Length)),
-                        $"Hello · Id={_crypto.Fingerprint} · Eph=P-256 (ephemeral) · Nonce=32B · PLAINTEXT (public values only)"));
+                        Hex(c.MyHello), $"Id={_crypto.Fingerprint} · ECDHE P-256" +
+                        (c.Kem is not null ? " · ML-KEM-768 encapsulation key (1184 B)" : "") + " · public values only"));
 
-                // 2) Chờ có khóa phiên, sau đó mọi thứ đều Sealed
                 await c.KeysReady.Task.WaitAsync(ct).ConfigureAwait(false);
+
+                if (c.KemCiphertextOut is { } kemCt)
+                {
+                    byte[] rec = new byte[Protocol.HeaderSize + kemCt.Length];
+                    Protocol.WriteHeader(rec, RecordType.Kem, kemCt.Length);
+                    kemCt.CopyTo(rec, Protocol.HeaderSize);
+                    await c.Stream.WriteAsync(rec, ct).ConfigureAwait(false);
+                    Interlocked.Add(ref _bytesSent, rec.Length);
+                    if (TraceEnabled)
+                        Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), true, "KEM", null, rec.Length, null,
+                            Hex(kemCt), "ML-KEM-768 ciphertext (1088 B) — post-quantum share of the session secret"));
+                }
 
                 while (true)
                 {
@@ -638,20 +638,16 @@ namespace networkApp
                     else
                     {
                         if (!c.Draining) continue;
-                        // Hết hàng + đang đóng êm → gửi Bye, đóng chiều ghi (FIN), để reader nhận nốt
-                        await WriteSealedAsync(c, new OutFrame(PacketType.Bye, Array.Empty<byte>(), 0, 0, false, null), ct)
-                            .ConfigureAwait(false);
+                        await WriteSealedAsync(c, new OutFrame(PacketType.Bye, Array.Empty<byte>(), 0, 0, false, null), ct).ConfigureAwait(false);
                         try { c.Client.Client.Shutdown(SocketShutdown.Send); } catch { }
                         return;
                     }
                     await WriteSealedAsync(c, f, ct).ConfigureAwait(false);
+                    await MaybeKeyUpdateAsync(c, ct).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                Close(c, c.Draining ? CloseReason.Closed : ClassifyIo(ex));
-            }
+            catch (Exception ex) { Close(c, c.Draining ? CloseReason.Closed : ClassifyIo(ex)); }
             finally
             {
                 DrainQueues(c);
@@ -659,30 +655,45 @@ namespace networkApp
             }
         }
 
-        /// <summary>
-        /// [1B 'S'][4B len][ AES-GCM( 1B PacketType ‖ payload ) ][16B tag]
-        /// Mã hóa tại chỗ trong MỘT buffer thuê từ pool → một lần WriteAsync = một lời gọi hệ thống.
-        /// </summary>
+        /// <summary>TLS 1.3-style KeyUpdate: announce under the old key, then ratchet; old key is erased.</summary>
+        private async ValueTask MaybeKeyUpdateAsync(Connection c, CancellationToken ct)
+        {
+            bool byVolume = c.TxSinceUpdate >= KeyUpdateBytes;
+            bool byTime = Environment.TickCount64 - c.LastKeyUpdateTick >= (long)KeyUpdateInterval.TotalMilliseconds;
+            if (!byVolume && !byTime) return;
+
+            await WriteSealedAsync(c, new OutFrame(PacketType.KeyUpdate, Array.Empty<byte>(), 0, 0, false, null), ct).ConfigureAwait(false);
+            c.Tx!.Ratchet();
+            c.TxSinceUpdate = 0;
+            c.LastKeyUpdateTick = Environment.TickCount64;
+            if (TraceEnabled)
+                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), true, "KEYUPD", PacketType.KeyUpdate, 0, 0, "",
+                    $"Tx key ratcheted → generation {c.Tx.Generation} · previous key erased ({(byVolume ? "volume" : "time")} limit)"));
+        }
+
+        /// <summary>[S][len][AES-GCM(payload ‖ type ‖ zero padding)][tag] — sealed in place, one write.</summary>
         private async ValueTask WriteSealedAsync(Connection c, OutFrame f, CancellationToken ct)
         {
-            int plainLen = 1 + f.Count;
+            int plainLen = Protocol.PaddedLength(f.Type, f.Count);
             int bodyLen = plainLen + Protocol.TagSize;
             int total = Protocol.HeaderSize + bodyLen;
             byte[] buf = ArrayPool<byte>.Shared.Rent(total);
             try
             {
                 Protocol.WriteHeader(buf, RecordType.Sealed, bodyLen);
-                buf[Protocol.HeaderSize] = (byte)f.Type;
-                f.Buffer.AsSpan(f.Offset, f.Count).CopyTo(buf.AsSpan(Protocol.HeaderSize + 1));
+                f.Buffer.AsSpan(f.Offset, f.Count).CopyTo(buf.AsSpan(Protocol.HeaderSize));
+                buf[Protocol.HeaderSize + f.Count] = (byte)f.Type;
+                buf.AsSpan(Protocol.HeaderSize + f.Count + 1, plainLen - f.Count - 1).Clear(); // pooled buffer: clear padding
                 ulong seq = c.Tx!.Counter;
                 c.Tx.SealInPlace(buf.AsSpan(Protocol.HeaderSize, plainLen),
                                  buf.AsSpan(Protocol.HeaderSize + plainLen, Protocol.TagSize),
-                                 buf.AsSpan(0, Protocol.HeaderSize)); // AAD = header
+                                 buf.AsSpan(0, Protocol.HeaderSize));
                 await c.Stream.WriteAsync(buf.AsMemory(0, total), ct).ConfigureAwait(false);
                 Interlocked.Add(ref _bytesSent, total);
+                c.TxSinceUpdate += total;
                 f.Done?.TrySetResult();
                 if (TraceEnabled)
-                    TraceSealed(c, true, f.Type, total, seq, buf.AsSpan(Protocol.HeaderSize, bodyLen), f.Count,
+                    TraceSealed(c, true, f.Type, total, seq, buf.AsSpan(Protocol.HeaderSize, Math.Min(16, bodyLen)), f.Count,
                                 ref c.TxAgg, ref c.TxAggBytes, ref c.TxAggTick);
             }
             catch (Exception ex)
@@ -697,7 +708,10 @@ namespace networkApp
             }
         }
 
-        // ---------------- Reader loop ----------------
+        // ---------------- Reader ----------------
+
+        private sealed class SelfConnectionException : Exception { }
+        private sealed class PolicyException : Exception { public PolicyException(string m) : base(m) { } }
 
         private async Task ReaderLoopAsync(Connection c)
         {
@@ -705,46 +719,79 @@ namespace networkApp
             byte[] header = new byte[Protocol.HeaderSize];
             byte[] wirePreview = new byte[16];
             CloseReason reason = CloseReason.Closed;
+            string? detail = null;
             try
             {
-                // ===== Bắt tay (có hạn chót — kẻ mở kết nối rồi im lặng sẽ bị đá) =====
                 using (var hs = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
-                    hs.CancelAfter(HandshakeTimeout);
+                    hs.CancelAfter(HandshakeTimeout); // silent clients are dropped
 
                     var (type, len) = await Protocol.ReadHeaderAsync(c.Stream, header, hs.Token).ConfigureAwait(false);
                     if (type != RecordType.Hello || len > Protocol.MaxHelloSize)
-                        throw new HlcProtocolException("Gói đầu tiên phải là Hello");
+                        throw new HlcProtocolException("First record must be Hello");
                     byte[] helloBytes = new byte[len];
                     await c.Stream.ReadExactlyAsync(helloBytes, hs.Token).ConfigureAwait(false);
                     Interlocked.Add(ref _bytesReceived, Protocol.HeaderSize + len);
-                    ProcessHello(c, helloBytes);
+
+                    var (hello, fp) = ParseHello(helloBytes);
+                    bool peerHybrid = hello.Kex?.Contains(Handshake.SuiteHybrid) == true;
+                    byte[]? kemCt = null, kemSecret = null;
+
+                    if (c.IsInitiator)
+                    {
+                        if (hello.Kem is not null) throw new HlcProtocolException("Responder must not send a KEM key");
+                        if (c.Kem is not null && peerHybrid)
+                        {
+                            (type, len) = await Protocol.ReadHeaderAsync(c.Stream, header, hs.Token).ConfigureAwait(false);
+                            if (type != RecordType.Kem || len != MlKem768.CiphertextSize)
+                                throw new HlcProtocolException("Expected ML-KEM ciphertext");
+                            kemCt = new byte[len];
+                            await c.Stream.ReadExactlyAsync(kemCt, hs.Token).ConfigureAwait(false);
+                            Interlocked.Add(ref _bytesReceived, Protocol.HeaderSize + len);
+                            kemSecret = c.Kem.Decapsulate(kemCt);
+                            if (TraceEnabled)
+                                Emit(new FrameTrace(DateTime.Now, c.Id, hello.Name, false, "KEM", null, Protocol.HeaderSize + len, null,
+                                    Hex(kemCt), "ML-KEM-768 ciphertext (1088 B) → decapsulated · post-quantum share of the session secret"));
+                        }
+                    }
+                    else if (hello.Kem is not null && AllowPostQuantum && MlKem768.IsSupported)
+                    {
+                        (kemCt, kemSecret) = MlKem768.Encapsulate(hello.Kem);
+                        c.KemCiphertextOut = kemCt;
+                    }
+
+                    if (RequirePostQuantum && kemSecret is null)
+                        throw new PolicyException("Peer does not support post-quantum key exchange");
+
+                    var keys = c.IsInitiator
+                        ? Handshake.Derive(c.Ephemeral, hello.Eph, c.MyHello, helloBytes, kemCt, kemSecret, LabEcdhTap)
+                        : Handshake.Derive(c.Ephemeral, hello.Eph, helloBytes, c.MyHello, kemCt, kemSecret, LabEcdhTap);
+                    CompleteKeyExchange(c, hello, fp, helloBytes, keys);
 
                     (type, len) = await Protocol.ReadHeaderAsync(c.Stream, header, hs.Token).ConfigureAwait(false);
                     if (type != RecordType.Sealed || len < 1 + Protocol.TagSize || len > Protocol.MaxHelloSize)
-                        throw new HlcProtocolException("Thiếu gói Auth");
+                        throw new HlcProtocolException("Missing Auth");
                     byte[] auth = new byte[len];
                     await c.Stream.ReadExactlyAsync(auth, hs.Token).ConfigureAwait(false);
                     Interlocked.Add(ref _bytesReceived, Protocol.HeaderSize + len);
+                    string authHex = Hex(auth);
                     int plain = len - Protocol.TagSize;
-                    string authHex = Convert.ToHexString(auth, 0, Math.Min(16, len));
                     c.Rx!.OpenInPlace(auth.AsSpan(0, plain), auth.AsSpan(plain, Protocol.TagSize), header);
-                    if ((PacketType)auth[0] != PacketType.Auth)
-                        throw new HlcProtocolException("Gói Sealed đầu tiên phải là Auth");
-                    VerifyAuth(c, auth.AsSpan(1, plain - 1));
+                    int sigLen = Protocol.ParseInner(auth.AsSpan(0, plain), out var inner);
+                    if (inner != PacketType.Auth) throw new HlcProtocolException("First sealed record must be Auth");
+                    VerifyAuth(c, auth.AsSpan(0, sigLen));
                     if (TraceEnabled)
                         Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "AUTH", PacketType.Auth,
                             Protocol.HeaderSize + len, 0, authHex,
-                            $"ECDSA-P256 signature over transcript ✓ · decrypted with fresh key (key confirmation) · identity {c.Fingerprint}"));
+                            $"ECDSA-P256 signature over transcript ✓ · key confirmation ✓ · identity {c.Fingerprint}"));
                 }
                 OnAuthenticated(c);
 
-                // ===== Vòng nhận chính =====
                 while (true)
                 {
                     var (type, len) = await Protocol.ReadHeaderAsync(c.Stream, header, ct).ConfigureAwait(false);
                     if (type != RecordType.Sealed || len < 1 + Protocol.TagSize)
-                        throw new HlcProtocolException($"Record không hợp lệ: {type}");
+                        throw new HlcProtocolException($"Unexpected record {type}");
 
                     byte[] buf = ArrayPool<byte>.Shared.Rent(len);
                     try
@@ -758,25 +805,19 @@ namespace networkApp
                         bool tracing = TraceEnabled;
                         if (tracing) Buffer.BlockCopy(buf, 0, wirePreview, 0, Math.Min(16, len));
                         c.Rx.OpenInPlace(buf.AsSpan(0, plain), buf.AsSpan(plain, Protocol.TagSize), header);
+                        int payloadLen = Protocol.ParseInner(buf.AsSpan(0, plain), out var inner);
                         if (tracing)
-                            TraceSealed(c, false, (PacketType)buf[0], Protocol.HeaderSize + len, seq,
-                                        wirePreview.AsSpan(0, Math.Min(16, len)), plain - 1,
-                                        ref c.RxAgg, ref c.RxAggBytes, ref c.RxAggTick);
-                        await DispatchAsync(c, (PacketType)buf[0], buf.AsMemory(1, plain - 1)).ConfigureAwait(false);
+                            TraceSealed(c, false, inner, Protocol.HeaderSize + len, seq, wirePreview.AsSpan(0, Math.Min(16, len)),
+                                        payloadLen, ref c.RxAgg, ref c.RxAggBytes, ref c.RxAggTick);
+                        await DispatchAsync(c, inner, buf.AsMemory(0, payloadLen)).ConfigureAwait(false);
                     }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(buf);
-                    }
+                    finally { ArrayPool<byte>.Shared.Return(buf); }
                 }
             }
-            catch (AuthenticationTagMismatchException)
-            {
-                // Sai tag LÚC BẮT TAY = hai bên không cùng khóa (vd. MITM thay khóa tạm) → xác thực thất bại
-                reason = c.Info is null ? CloseReason.AuthFailed : CloseReason.Tampered;
-            }
+            catch (AuthenticationTagMismatchException) { reason = c.Info is null ? CloseReason.AuthFailed : CloseReason.Tampered; }
             catch (CryptographicException) { reason = c.Info is null ? CloseReason.AuthFailed : CloseReason.Tampered; }
             catch (SelfConnectionException) { reason = CloseReason.SelfConnection; }
+            catch (PolicyException ex) { reason = CloseReason.Policy; detail = ex.Message; }
             catch (HlcProtocolException) { reason = CloseReason.ProtocolError; }
             catch (JsonException) { reason = CloseReason.ProtocolError; }
             catch (EndOfStreamException) { reason = c.Draining ? CloseReason.PeerLeft : CloseReason.Closed; }
@@ -787,76 +828,74 @@ namespace networkApp
             catch (Exception ex) { reason = ClassifyIo(ex); }
             finally
             {
-                Close(c, reason);
+                Close(c, reason, detail);
                 c.Rx?.Dispose();
             }
         }
 
-        private sealed class SelfConnectionException : Exception { }
-
-        private void ProcessHello(Connection c, byte[] helloBytes)
+        private (HelloMsg Hello, string Fingerprint) ParseHello(byte[] helloBytes)
         {
-            var h = JsonSerializer.Deserialize<HelloMsg>(helloBytes)
-                    ?? throw new HlcProtocolException("Hello rỗng");
+            var h = JsonSerializer.Deserialize<HelloMsg>(helloBytes) ?? throw new HlcProtocolException("Empty Hello");
             if (h.P != Protocol.Magic || h.V != Protocol.Version)
-                throw new HlcProtocolException($"Sai phiên bản giao thức ({h.P} v{h.V})");
+                throw new HlcProtocolException($"Unsupported protocol {h.P} v{h.V}");
             if (h.Id is null || h.Eph is null || h.Nonce is null || h.Nonce.Length != Handshake.NonceSize ||
-                h.Id.Length > 512 || h.Eph.Length > 512 || h.Port is <= 0 or > 65535)
-                throw new HlcProtocolException("Hello thiếu trường");
-            if (!CryptoService.IsValidIdentityKey(h.Id))
-                throw new CryptographicException("Khóa danh tính không hợp lệ");
+                h.Id.Length > 512 || h.Eph.Length > 512 || h.Port is <= 0 or > 65535 ||
+                (h.Kem is not null && h.Kem.Length != MlKem768.EncapsulationKeySize))
+                throw new HlcProtocolException("Malformed Hello");
+            if (!CryptoService.IsValidIdentityKey(h.Id)) throw new CryptographicException("Invalid identity key");
 
             string fp = CryptoService.ComputeFingerprint(h.Id);
             if (fp == _crypto.Fingerprint) throw new SelfConnectionException();
+            string name = TextGuard.SafeLabel(h.Name, 64);
+            return (h with { Name = name.Length == 0 ? "(unnamed)" : name }, fp);
+        }
 
-            byte[] theirHello = helloBytes;
-            var keys = c.IsInitiator
-                ? Handshake.Derive(c.Ephemeral, h.Eph, c.MyHello, theirHello)
-                : Handshake.Derive(c.Ephemeral, h.Eph, theirHello, c.MyHello);
-            c.Ephemeral.Dispose(); // hủy khóa tạm NGAY → forward secrecy
+        private void CompleteKeyExchange(Connection c, HelloMsg h, string fp, byte[] helloBytes, Handshake.Keys keys)
+        {
+            c.Ephemeral.Dispose(); // forward secrecy: ephemeral secrets die with the handshake
+            c.Kem?.Dispose();
+            c.Kem = null;
 
             c.Tx = new CipherState(c.IsInitiator ? keys.InitiatorToResponder : keys.ResponderToInitiator);
             c.Rx = new CipherState(c.IsInitiator ? keys.ResponderToInitiator : keys.InitiatorToResponder);
             c.Transcript = keys.Transcript;
-            c.PeerHello = h with { Name = Clean(h.Name) };
+            c.PeerHello = h;
             c.Fingerprint = fp;
+            c.Suite = keys.Suite;
 
             if (TraceEnabled)
             {
                 Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "Hello", null,
-                    Protocol.HeaderSize + helloBytes.Length, null,
-                    Convert.ToHexString(helloBytes, 0, Math.Min(16, helloBytes.Length)),
-                    $"Peer Hello · Id={fp} · Eph=P-256 · v{h.V} · port {h.Port} · PLAINTEXT"));
-                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "KEY", null, 0, null,
-                    Convert.ToHexString(keys.Transcript, 0, 8),
-                    $"ECDHE(P-256) → Z · HKDF-SHA256(salt = SHA-256(transcript)) → k_i2r, k_r2i (AES-256-GCM) · " +
-                    $"role {(c.IsInitiator ? "initiator" : "responder")} · ephemeral private key DESTROYED (PFS)"));
+                    Protocol.HeaderSize + helloBytes.Length, null, Hex(helloBytes),
+                    $"Peer Hello · Id={fp} · suites {string.Join(", ", h.Kex ?? Array.Empty<string>())}" +
+                    (h.Kem is not null ? " · ML-KEM-768 key" : "")));
+                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "KEY", null, 0, null, Hex(keys.Transcript),
+                    keys.Suite == Handshake.SuiteHybrid
+                        ? "HYBRID: ECDHE(P-256) ‖ ML-KEM-768 → HKDF-SHA256(salt = transcript) → k_i2r, k_r2i · ephemeral keys destroyed"
+                        : "CLASSICAL: ECDHE(P-256) → HKDF-SHA256(salt = transcript) → k_i2r, k_r2i · ephemeral key destroyed"));
             }
 
-            // Auth phải là gói Sealed ĐẦU TIÊN → enqueue trước khi mở cổng cho writer
+            // Auth must be the first sealed record: enqueue before releasing the writer.
             byte[] sig = _crypto.Sign(Handshake.AuthData(keys.Transcript, c.IsInitiator));
             TryEnqueueHigh(c, new OutFrame(PacketType.Auth, sig, 0, sig.Length, false, null), allowBeforeAuth: true);
             c.KeysReady.TrySetResult();
-
-            static string Clean(string? s)
-            {
-                s = new string((s ?? "").Where(ch => !char.IsControl(ch)).Take(64).ToArray()).Trim();
-                return s.Length == 0 ? "(unnamed)" : s;
-            }
         }
 
         private static void VerifyAuth(Connection c, ReadOnlySpan<byte> signature)
         {
             byte[] expected = Handshake.AuthData(c.Transcript!, asInitiator: !c.IsInitiator);
             if (!CryptoService.Verify(c.PeerHello!.Id, expected, signature))
-                throw new CryptographicException("Chữ ký Auth sai — có thể bị tấn công MITM");
+                throw new CryptographicException("Auth signature invalid");
         }
 
         private void OnAuthenticated(Connection c)
         {
             var h = c.PeerHello!;
+            if (IdentityFilter is { } allow && !allow(c.Fingerprint!))
+                throw new PolicyException($"Identity {c.Fingerprint} is not on the allowlist (lockdown)");
+
             var info = new PeerSessionInfo(c.Fingerprint!, h.Name, h.Id, c.Remote, h.Port,
-                                           ComposeSessionId(c), c.IsInitiator, h.Instance);
+                                           Convert.ToHexString(c.Transcript!, 0, 6), c.IsInitiator, h.Instance, c.Suite);
             c.Info = info;
             c.LastRxTick = Environment.TickCount64;
 
@@ -882,25 +921,12 @@ namespace networkApp
             if (becameActive) Raise(() => SessionEstablished?.Invoke(info));
         }
 
-        private static string ComposeSessionId(Connection c)
-        {
-            // Session ID dẫn xuất từ transcript — hai bên hiển thị giống hệt nhau
-            byte[] h = SHA256.HashData(c.Transcript!);
-            return Convert.ToHexString(h, 0, 6);
-        }
-
-        /// <summary>
-        /// Tie-break TẤT ĐỊNH khi có 2 kết nối cùng tới một peer (cả hai bấm gửi cùng lúc):
-        /// giữ kết nối do bên có fingerprint NHỎ HƠN khởi tạo. Hai bên tự tính ra cùng một
-        /// kết luận mà không cần trao đổi gì thêm. Cùng người khởi tạo → giữ kết nối mới hơn
-        /// (trường hợp reconnect sau khi mạng chập chờn).
-        /// </summary>
+        /// <summary>Deterministic on both sides: keep the connection initiated by the lower fingerprint; same initiator → newer wins.</summary>
         private bool PreferNew(Connection existing, Connection candidate)
         {
             string InitiatorOf(Connection x) => x.IsInitiator ? _crypto.Fingerprint : x.Fingerprint!;
             string a = InitiatorOf(existing), b = InitiatorOf(candidate);
-            if (a == b) return true;
-            return string.CompareOrdinal(b, a) < 0;
+            return a == b || string.CompareOrdinal(b, a) < 0;
         }
 
         private ValueTask DispatchAsync(Connection c, PacketType type, ReadOnlyMemory<byte> payload)
@@ -909,8 +935,8 @@ namespace networkApp
             switch (type)
             {
                 case PacketType.Ping:
-                    // KHÔNG await ghi trong reader loop (tránh deadlock khi 2 bên cùng đẩy file)
-                    TryEnqueueHigh(c, new OutFrame(PacketType.Pong, payload.ToArray(), 0, payload.Length, false, null));
+                    if (payload.Length == 8) // echo only well-formed probes; never await writes here
+                        TryEnqueueHigh(c, new OutFrame(PacketType.Pong, payload.ToArray(), 0, 8, false, null));
                     return ValueTask.CompletedTask;
 
                 case PacketType.Pong:
@@ -923,32 +949,39 @@ namespace networkApp
                     }
                     return ValueTask.CompletedTask;
 
+                case PacketType.KeyUpdate:
+                    c.Rx!.Ratchet();
+                    if (TraceEnabled)
+                        Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "KEYUPD", PacketType.KeyUpdate, 0, 0, "",
+                            $"Rx key ratcheted → generation {c.Rx.Generation} · previous key erased"));
+                    return ValueTask.CompletedTask;
+
                 case PacketType.Bye:
-                    // Bên kia đóng êm (thoát app / tie-break). Ngừng dùng kết nối này để gửi.
                     BeginGracefulClose(c, CloseReason.PeerLeft);
                     return ValueTask.CompletedTask;
 
                 case PacketType.Auth:
-                    throw new HlcProtocolException("Auth lặp lại");
+                    throw new HlcProtocolException("Duplicate Auth");
 
                 case PacketType.Text:
+                    if (payload.Length > MaxTextBytes) throw new HlcProtocolException("Oversized text message");
                     string text = Encoding.UTF8.GetString(payload.Span);
                     Raise(() => TextReceived?.Invoke(fp, text));
                     return ValueTask.CompletedTask;
 
                 default:
-                    return InvokeFrameHandlerAsync(fp, type, payload);
+                    return InvokeHandlerAsync(fp, type, payload);
             }
         }
 
-        private async ValueTask InvokeFrameHandlerAsync(string fp, PacketType type, ReadOnlyMemory<byte> payload)
+        private async ValueTask InvokeHandlerAsync(string fp, PacketType type, ReadOnlyMemory<byte> payload)
         {
-            if (!_handlers.TryGetValue(type, out var handler)) return; // loại gói chưa ai đăng ký → bỏ qua
+            if (!_handlers.TryGetValue(type, out var handler)) return;
             try { await handler(fp, type, payload).ConfigureAwait(false); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Lỗi tầng ứng dụng không được phép giết kết nối của mọi transfer khác
-                System.Diagnostics.Debug.WriteLine($"[FrameHandler] {type}: {ex}");
+                // Application faults must not tear down the transport.
+                System.Diagnostics.Debug.WriteLine($"[handler] {type}: {ex}");
             }
         }
 
@@ -966,104 +999,59 @@ namespace networkApp
                     BinaryPrimitives.WriteInt64LittleEndian(ping, Environment.TickCount64);
                     TryEnqueueHigh(c, new OutFrame(PacketType.Ping, (byte[])ping.Clone(), 0, 8, false, null));
                     await Task.Delay(PingIntervalMs, ct).ConfigureAwait(false);
-
                     if (Environment.TickCount64 - Volatile.Read(ref c.LastRxTick) > DeadAfterMs)
                     {
-                        Close(c, CloseReason.Timeout); // im lặng quá lâu → coi như mất mạng
+                        Close(c, CloseReason.Timeout);
                         return;
                     }
                 }
             }
-            catch { /* kết nối đã đóng */ }
+            catch { }
         }
 
-        // ---------------- Đóng kết nối ----------------
+        // ---------------- Close ----------------
 
-        /// <summary>Đóng êm: gửi nốt hàng đợi → Bye → FIN; reader nhận nốt dữ liệu của bên kia.</summary>
+        /// <summary>Flush queue → Bye → FIN; the reader drains the peer's remaining data.</summary>
         private void BeginGracefulClose(Connection c, CloseReason reason)
         {
             if (c.IsClosed || c.Draining) return;
             c.Reason = reason;
             c.Draining = true;
             DetachSession(c, reason);
-            c.Items.Release(); // đánh thức writer
+            c.Items.Release();
             _ = Task.Delay(4000).ContinueWith(_ => Close(c, reason), TaskScheduler.Default);
         }
 
-        private void Close(Connection c, CloseReason reason)
+        private void Close(Connection c, CloseReason reason, string? detail = null)
         {
             if (Interlocked.Exchange(ref c.ClosedFlag, 1) == 1) return;
             if (!c.Draining) c.Reason = reason;
             try { c.Cts.Cancel(); } catch { }
             try { c.Client.Dispose(); } catch { }
             try { c.Ephemeral.Dispose(); } catch { }
+            try { c.Kem?.Dispose(); } catch { }
             DrainQueues(c);
             _all.TryRemove(c.Id, out _);
             DetachSession(c, c.Reason);
 
             if (TraceEnabled)
-                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "CLOSE", null, 0, null, "",
-                    $"Connection closed: {c.Reason}"));
+                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), false, "CLOSE", null, 0, null, "", $"Connection closed: {c.Reason}"));
 
             if (!c.Authenticated.Task.IsCompleted)
             {
-                c.Authenticated.TrySetException(new PeerUnavailableException(DescribeReject(c.Reason), c.Reason));
+                string why = detail ?? DescribeReject(c.Reason);
+                c.Authenticated.TrySetException(new PeerUnavailableException(why, c.Reason));
                 if (c.Reason is CloseReason.Tampered or CloseReason.AuthFailed or CloseReason.ProtocolError
-                             or CloseReason.SelfConnection or CloseReason.Timeout)
+                             or CloseReason.SelfConnection or CloseReason.Timeout or CloseReason.Policy)
                 {
                     Interlocked.Increment(ref _rejected);
-                    Raise(() => ConnectionRejected?.Invoke(c.Remote.ToString(), c.Reason, DescribeReject(c.Reason)));
+                    Raise(() => ConnectionRejected?.Invoke(c.Remote.ToString(), c.Reason, why));
                 }
             }
             else if (c.Reason == CloseReason.Tampered)
             {
                 Interlocked.Increment(ref _rejected);
             }
-        }
-
-        private long _rejected;
-        /// <summary>Số kết nối/phiên bị cắt vì lý do an ninh (giả mạo, sai chữ ký, sai giao thức...).</summary>
-        public long RejectedConnections => Interlocked.Read(ref _rejected);
-
-        // ---------------- Protocol Inspector ----------------
-
-        private static string PeerLabel(Connection c) => c.Info?.Name ?? c.PeerHello?.Name ?? c.Remote.ToString();
-
-        private void Emit(FrameTrace t)
-        {
-            try { FrameTraced?.Invoke(t); }
-            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[Trace] {ex.Message}"); }
-        }
-
-        /// <summary>Ghi lại một record Sealed. Record dữ liệu khối được GỘP (tối đa ~4 dòng/giây/chiều).</summary>
-        private void TraceSealed(Connection c, bool outgoing, PacketType inner, int wire, ulong seq,
-                                 ReadOnlySpan<byte> cipherPreview, int plainLen,
-                                 ref int agg, ref long aggBytes, ref long aggTick)
-        {
-            if (inner is PacketType.FileChunk or PacketType.LinkProbe)
-            {
-                agg++;
-                aggBytes += wire;
-                long now = Environment.TickCount64;
-                if (now - aggTick < 250) return;
-                aggTick = now;
-                int n = agg; long b = aggBytes;
-                agg = 0; aggBytes = 0;
-                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), outgoing, "Sealed", inner, (int)Math.Min(b, int.MaxValue),
-                    seq, Convert.ToHexString(cipherPreview), $"{n} bulk records · {b / 1024} KB · seq up to {seq}", n));
-                return;
-            }
-            string note = inner switch
-            {
-                PacketType.Ping => "heartbeat ping (RTT probe)",
-                PacketType.Pong => "heartbeat pong",
-                PacketType.Auth => "ECDSA signature over handshake transcript",
-                PacketType.Text => $"chat message · {plainLen} B plaintext",
-                PacketType.Bye => "graceful close",
-                _ => $"{plainLen} B plaintext",
-            };
-            Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), outgoing, "Sealed", inner, wire, seq,
-                Convert.ToHexString(cipherPreview), note));
         }
 
         private void DetachSession(Connection c, CloseReason reason)
@@ -1087,12 +1075,13 @@ namespace networkApp
 
         private static string DescribeReject(CloseReason r) => r switch
         {
-            CloseReason.SelfConnection => "Đây là chính máy này",
-            CloseReason.AuthFailed => "Xác thực danh tính thất bại",
-            CloseReason.Tampered => "Gói bị sửa đổi trên đường truyền",
-            CloseReason.ProtocolError => "Sai giao thức",
-            CloseReason.Timeout => "Hết thời gian bắt tay",
-            _ => "Kết nối bị đóng",
+            CloseReason.SelfConnection => "This is the local machine",
+            CloseReason.AuthFailed => "Handshake authentication failed",
+            CloseReason.Tampered => "Record modified in transit",
+            CloseReason.ProtocolError => "Protocol violation",
+            CloseReason.Timeout => "Handshake timeout",
+            CloseReason.Policy => "Rejected by security policy",
+            _ => "Connection closed",
         };
 
         private static CloseReason ClassifyIo(Exception ex) => ex switch
@@ -1103,13 +1092,56 @@ namespace networkApp
             _ => CloseReason.NetworkError,
         };
 
+        // ---------------- Inspector ----------------
+
+        private static string PeerLabel(Connection c) => c.Info?.Name ?? c.PeerHello?.Name ?? c.Remote.ToString();
+        private static string Hex(ReadOnlySpan<byte> b) => Convert.ToHexString(b[..Math.Min(16, b.Length)]);
+
+        private void Emit(FrameTrace t)
+        {
+            try { FrameTraced?.Invoke(t); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[trace] {ex.Message}"); }
+        }
+
+        /// <summary>Bulk records are aggregated (≤ 4 rows/s per direction) to keep the UI responsive.</summary>
+        private void TraceSealed(Connection c, bool outgoing, PacketType inner, int wire, ulong seq,
+                                 ReadOnlySpan<byte> cipherPreview, int payloadLen,
+                                 ref int agg, ref long aggBytes, ref long aggTick)
+        {
+            string gen = $"g{(outgoing ? c.Tx?.Generation : c.Rx?.Generation) ?? 0}";
+            if (inner is PacketType.FileChunk or PacketType.LinkProbe)
+            {
+                agg++;
+                aggBytes += wire;
+                long now = Environment.TickCount64;
+                if (now - aggTick < 250) return;
+                aggTick = now;
+                int n = agg; long b = aggBytes;
+                agg = 0; aggBytes = 0;
+                Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), outgoing, "Sealed", inner, (int)Math.Min(b, int.MaxValue),
+                    seq, Convert.ToHexString(cipherPreview), $"{n} bulk records · {b / 1024} KB · key {gen}", n));
+                return;
+            }
+            string what = inner switch
+            {
+                PacketType.Ping => "heartbeat ping",
+                PacketType.Pong => "heartbeat pong",
+                PacketType.Text => "chat message",
+                PacketType.Bye => "graceful close",
+                PacketType.KeyUpdate => "key update announcement",
+                _ => inner.ToString(),
+            };
+            Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), outgoing, "Sealed", inner, wire, seq,
+                Convert.ToHexString(cipherPreview), $"{what} · {payloadLen} B padded to {wire - Protocol.HeaderSize - Protocol.TagSize} B · key {gen}"));
+        }
+
         private static void Raise(Action a)
         {
             try { a(); }
-            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[Messaging event] {ex}"); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[event] {ex}"); }
         }
 
-        /// <summary>CHỈ DÙNG CHO TEST: cắt phăng mọi kết nối (giả lập rút dây mạng).</summary>
+        /// <summary>Tests only: drop every connection abruptly (simulates a cable pull).</summary>
         internal void DebugKillConnections()
         {
             foreach (var c in _all.Values) Close(c, CloseReason.NetworkError);
@@ -1118,13 +1150,12 @@ namespace networkApp
         public void Dispose()
         {
             if (_cts.IsCancellationRequested) return;
-            // Báo Bye cho mọi peer để họ thấy mình offline NGAY (không phải chờ timeout 12s)
             var writers = new List<Task>();
             foreach (var c in _all.Values)
             {
                 if (c.Authenticated.Task.IsCompletedSuccessfully)
                 {
-                    BeginGracefulClose(c, CloseReason.Shutdown);
+                    BeginGracefulClose(c, CloseReason.Shutdown); // peers see us leave instantly
                     if (c.WriterTask is not null) writers.Add(c.WriterTask);
                 }
             }

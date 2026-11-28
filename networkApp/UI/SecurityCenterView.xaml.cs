@@ -14,16 +14,19 @@ using networkApp.Security;
 
 namespace networkApp
 {
-    /// <summary>Các dịch vụ mà Security Center cần — MainWindow tạo và truyền vào.</summary>
+    /// <summary>Services the Security Center depends on (composed by MainWindow).</summary>
     public sealed class SecurityContext
     {
         public required MessagingService Messaging { get; init; }
         public required DiscoveryService Discovery { get; init; }
+        public required CryptoService Crypto { get; init; }
         public required SecurityLog Log { get; init; }
         public required ThreatMonitor Monitor { get; init; }
+        public required CanaryService Canary { get; init; }
         public required LinkTestService LinkTest { get; init; }
+        public required SecurityPolicy Policy { get; init; }
+        public required Action ApplyPolicy { get; init; }
         public required string MachineName { get; init; }
-        public required string Fingerprint { get; init; }
         public required string ReportFolder { get; init; }
         public required Func<IEnumerable<PeerOption>> ConnectedPeers { get; init; }
     }
@@ -53,7 +56,7 @@ namespace networkApp
         private long _traceFrames, _traceBytes;
         private readonly List<byte> _entropySample = new();
 
-        /// <summary>Số sự kiện mức Cao/Nghiêm trọng chưa xem — MainWindow hiện badge.</summary>
+        /// <summary>Unseen High/Critical events (drives the sidebar badge).</summary>
         public event Action<int>? UnseenAlertsChanged;
         private int _unseen;
         public bool IsShown { get; set; }
@@ -75,17 +78,71 @@ namespace networkApp
             ctx.Monitor.Updated += () => Dispatcher.BeginInvoke(RefreshOverview);
             ctx.Discovery.NetworkChanged += () => Dispatcher.BeginInvoke(FillInterfaces);
 
-            // Protocol Inspector: sự kiện tới từ thread mạng → gom vào hàng đợi, UI rút 5 lần/giây
+            // Inspector: network threads enqueue, the UI drains 5×/s.
             ctx.Messaging.FrameTraced += t => _traceQueue.Enqueue(t);
             ctx.Messaging.TraceEnabled = true;
             _traceTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(200), DispatcherPriority.Background,
                 (_, _) => FlushTrace(), Dispatcher);
             _traceTimer.Start();
 
+            _loadingPolicy = true;
+            chkLockdown.IsChecked = ctx.Policy.Lockdown;
+            chkRequirePq.IsChecked = ctx.Policy.RequirePostQuantum;
+            chkRequirePq.IsEnabled = MessagingService.PostQuantumAvailable;
+            chkCanary.IsChecked = ctx.Policy.CanaryPorts;
+            _loadingPolicy = false;
+
             FillInterfaces();
             UpdateEventsEmpty();
             RefreshOverview();
             _ = RunAuditAsync();
+        }
+
+        // =====================================================================
+        //  Policy & crypto posture
+        // =====================================================================
+
+        private bool _loadingPolicy;
+
+        private void Policy_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_ctx is null || _loadingPolicy) return;
+            var p = _ctx.Policy;
+            p.Lockdown = chkLockdown.IsChecked == true;
+            p.RequirePostQuantum = chkRequirePq.IsChecked == true;
+            p.CanaryPorts = chkCanary.IsChecked == true;
+            p.Save();
+            _ctx.ApplyPolicy();
+            _ctx.Log.Add(Severity.Info, SecurityCategory.Device,
+                Localization.Pick("Chính sách bảo mật thay đổi", "Security policy changed"),
+                $"Lockdown={p.Lockdown} · RequirePQ={p.RequirePostQuantum} · Canary={p.CanaryPorts}" +
+                (p.CanaryPorts ? $" ({string.Join(", ", _ctx.Canary.ActivePorts)})" : ""));
+            RefreshOverview();
+        }
+
+        private void RefreshPosture()
+        {
+            if (_ctx is null) return;
+            bool pq = MessagingService.PostQuantumAvailable;
+            bool tpm = _ctx.Crypto.Storage == KeyStorage.Tpm;
+            string ok = "✓", no = "✗";
+            txtPosture.Text = string.Join("\n", new[]
+            {
+                $"{(pq ? ok : no)} " + Localization.Pick(
+                    pq ? "Trao đổi khóa hybrid hậu lượng tử: ECDHE-P256 + ML-KEM-768 (FIPS 203)" : "Trao đổi khóa: ECDHE-P256 (OS chưa có ML-KEM)",
+                    pq ? "Hybrid post-quantum key exchange: ECDHE-P256 + ML-KEM-768 (FIPS 203)" : "Key exchange: ECDHE-P256 (ML-KEM unavailable on this OS)"),
+                $"{(tpm ? ok : "•")} " + Localization.Pick(
+                    tpm ? "Khóa danh tính ECDSA P-256 nằm trong TPM 2.0 — không thể xuất" : "Khóa danh tính ECDSA P-256 bọc DPAPI (danh tính mới sẽ dùng TPM)",
+                    tpm ? "ECDSA P-256 identity key inside TPM 2.0 — non-exportable" : "ECDSA P-256 identity key, DPAPI-wrapped (new identities use the TPM)"),
+                $"{ok} " + Localization.Pick("AES-256-GCM · nonce bộ đếm · KeyUpdate mỗi 64 MB / 10 phút", "AES-256-GCM · counter nonces · KeyUpdate every 64 MB / 10 min"),
+                $"{ok} " + Localization.Pick("Padding kiểu TLS 1.3 chống phân tích độ dài", "TLS 1.3-style padding against length analysis"),
+                $"{ok} " + Localization.Pick($"Discovery ký số, chống replay · {_ctx.Discovery.RejectedPackets} gói giả đã loại",
+                                             $"Signed, replay-protected discovery · {_ctx.Discovery.RejectedPackets} forged packets dropped"),
+            });
+            txtCanaryState.Text = _ctx.Policy.CanaryPorts
+                ? Localization.Pick($"Đang canh: {string.Join(", ", _ctx.Canary.ActivePorts)} · {_ctx.Canary.Hits} lần chạm",
+                                    $"Watching: {string.Join(", ", _ctx.Canary.ActivePorts)} · {_ctx.Canary.Hits} hit(s)")
+                : "";
         }
 
         public void MarkSeen()
@@ -116,12 +173,13 @@ namespace networkApp
         private void UpdateEventsEmpty() => txtNoEvents.Visibility = _events.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         // =====================================================================
-        //  TỔNG QUAN
+        //  Overview
         // =====================================================================
 
         private void RefreshOverview()
         {
             if (_ctx is null) return;
+            RefreshPosture();
             if (_lastAudit is { } a)
             {
                 ovScore.Text = $"{a.Score}";
@@ -171,7 +229,7 @@ namespace networkApp
             => (System.Windows.Media.Brush)FindResource(score >= 80 ? "SuccessText" : score >= 50 ? "WarnText" : "DangerText");
 
         // =====================================================================
-        //  KIỂM ĐỊNH LAN
+        //  LAN audit
         // =====================================================================
 
         private void FillInterfaces()
@@ -199,7 +257,7 @@ namespace networkApp
             btnStopLan.IsEnabled = true;
             _hosts.Clear();
             _hostByIp.Clear();
-            bool whole = chkWhole.IsChecked == true; // đọc control TRƯỚC khi sang thread nền
+            bool whole = chkWhole.IsChecked == true; // read UI state before leaving the UI thread
             var token = _scanCts.Token;
             var (first, last) = LanScanner.RangeFor(iface, whole);
             string range = $"{Knowledge.FromUInt(first)} – {Knowledge.FromUInt(last)}";
@@ -219,7 +277,7 @@ namespace networkApp
                     h => Dispatcher.BeginInvoke(() => UpsertHost(h)), token));
                 _lastLan.Clear();
                 _lastLan.AddRange(result);
-                foreach (var h in result) UpsertHost(h); // đã ở UI thread — cập nhật bản cuối cùng
+                foreach (var h in result) UpsertHost(h); // final state (already on the UI thread)
 
                 int risky = result.Count(h => h.MaxRisk >= Severity.High);
                 txtLanStatus.Text = Localization.Pick(
@@ -258,7 +316,7 @@ namespace networkApp
         private void btnStopLan_Click(object sender, RoutedEventArgs e) => _scanCts?.Cancel();
 
         // =====================================================================
-        //  MÁY NÀY
+        //  This device
         // =====================================================================
 
         private void btnAudit_Click(object sender, RoutedEventArgs e) => _ = RunAuditAsync();
@@ -312,7 +370,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  SOI GIAO THỨC
+        //  Protocol inspector
         // =====================================================================
 
         private void FlushTrace()
@@ -355,7 +413,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  ATTACK LAB
+        //  Attack lab
         // =====================================================================
 
         private async void btnLab_Click(object sender, RoutedEventArgs e)
@@ -374,7 +432,7 @@ namespace networkApp
                     txtLabStatus.Text = $"{_lab.Count}/{SecurityLab.ScenarioCount} · {r.Attack}";
                     lstLab.ScrollIntoView(_lab[^1]);
                 }), CancellationToken.None));
-                await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background); // chờ các kết quả cuối được thêm
+                await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background); // let queued results render
                 int blocked = _lab.Count(x => x.Blocked);
                 txtLabStatus.Text = Localization.Pick($"{blocked}/{_lab.Count} đòn bị chặn · {sw.Elapsed.TotalSeconds:0.0}s",
                                                       $"{blocked}/{_lab.Count} attacks blocked · {sw.Elapsed.TotalSeconds:0.0}s");
@@ -388,7 +446,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  CÔNG CỤ
+        //  Tools
         // =====================================================================
 
         private void Console(string line) => Dispatcher.BeginInvoke(() =>
@@ -462,7 +520,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  BÁO CÁO
+        //  Report
         // =====================================================================
 
         private void btnExport_Click(object sender, RoutedEventArgs e)
@@ -470,7 +528,7 @@ namespace networkApp
             if (_ctx is null) return;
             try
             {
-                string path = ReportExporter.Export(_ctx.ReportFolder, _ctx.MachineName, _ctx.Fingerprint, _lastAudit,
+                string path = ReportExporter.Export(_ctx.ReportFolder, _ctx.MachineName, _ctx.Crypto.Fingerprint, _lastAudit,
                     _lastLan, _lab.Select(l => l.Result).ToList(), _ctx.Log.Snapshot());
                 Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
             }

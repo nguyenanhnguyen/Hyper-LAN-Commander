@@ -8,15 +8,12 @@ namespace networkApp.Security
 {
     public enum Severity { Info = 0, Low = 1, Medium = 2, High = 3, Critical = 4 }
 
-    /// <summary>Một dịch vụ mạng phổ biến + mức rủi ro khi nó MỞ trong LAN + khuyến nghị khắc phục.</summary>
+    /// <summary>A common service, its risk when exposed on a LAN, and the remediation.</summary>
     public sealed record PortInfo(int Port, string Service, Severity Risk, string WhyVi, string WhyEn);
 
     public static class Knowledge
     {
-        /// <summary>
-        /// Danh mục cổng kiểm định — chọn theo các dịch vụ hay bị khai thác trong mạng nội bộ
-        /// (tham khảo CIS Controls, các bài học từ WannaCry/SMB, Mirai/Telnet, Redis/Mongo không mật khẩu).
-        /// </summary>
+        /// <summary>Audited ports: services most abused inside LANs (CIS Controls; WannaCry/SMB, Mirai/Telnet, open Redis/Mongo).</summary>
         public static readonly IReadOnlyList<PortInfo> Ports = new List<PortInfo>
         {
             new(21, "FTP", Severity.High, "FTP truyền mật khẩu dạng rõ. Thay bằng SFTP/FTPS.", "FTP sends credentials in cleartext. Use SFTP/FTPS instead."),
@@ -57,8 +54,7 @@ namespace networkApp.Security
         public static PortInfo Describe(int port) => ByPort.TryGetValue(port, out var p) ? p
             : new PortInfo(port, "?", Severity.Low, "Dịch vụ không xác định.", "Unknown service.");
 
-        // ================= Nhà sản xuất từ OUI (3 byte đầu MAC) =================
-        // Bảng rút gọn các hãng hay gặp trong LAN gia đình/văn phòng (nguồn: IEEE OUI registry).
+        // ================= Vendor by OUI (first 3 MAC bytes; subset of the IEEE registry) =================
         private static readonly Dictionary<string, string> Oui = new(StringComparer.OrdinalIgnoreCase)
         {
             ["00-50-56"] = "VMware", ["00-0C-29"] = "VMware", ["00-05-69"] = "VMware",
@@ -94,14 +90,11 @@ namespace networkApp.Security
         public static string Vendor(string mac)
         {
             if (string.IsNullOrEmpty(mac) || mac.Length < 8) return "";
-            if (Oui.TryGetValue(mac[..8], out var v)) return v; // vài hãng ảo hóa dùng dải "locally administered" có đăng ký
+            if (Oui.TryGetValue(mac[..8], out var v)) return v; // some virtualization vendors register locally-administered ranges
             return IsRandomizedMac(mac) ? Localization.Pick("MAC ngẫu nhiên (riêng tư)", "Randomized MAC (private)") : "";
         }
 
-        /// <summary>
-        /// Bit "locally administered" (bit 1 của byte đầu) = MAC do phần mềm đặt — điện thoại
-        /// iOS/Android/Windows bật "Private Wi-Fi address" sẽ có dạng này.
-        /// </summary>
+        /// <summary>Locally-administered, unicast MAC = software-assigned (iOS/Android/Windows "private Wi-Fi address").</summary>
         public static bool IsRandomizedMac(string mac)
             => mac.Length >= 2 && byte.TryParse(mac[..2], System.Globalization.NumberStyles.HexNumber, null, out byte b)
                && (b & 0x02) != 0 && (b & 0x01) == 0;
@@ -111,9 +104,9 @@ namespace networkApp.Security
                mac.StartsWith("01-00-5E", StringComparison.OrdinalIgnoreCase) ||
                mac.StartsWith("33-33", StringComparison.OrdinalIgnoreCase);
 
-        // ================= Phạm vi địa chỉ được phép kiểm định =================
+        // ================= Audit scope =================
 
-        /// <summary>Chỉ cho quét dải private (RFC 1918), link-local (RFC 3927) và loopback.</summary>
+        /// <summary>Only RFC 1918 private, RFC 3927 link-local and loopback ranges may be audited.</summary>
         public static bool IsAuditable(IPAddress ip)
         {
             if (ip.AddressFamily != AddressFamily.InterNetwork) return false;

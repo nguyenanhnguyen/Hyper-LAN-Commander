@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Windows;
@@ -6,11 +6,8 @@ using System.Windows;
 namespace networkApp
 {
     /// <summary>
-    /// Song ngữ EN/VI theo cơ chế DynamicResource của WPF:
-    /// - Mọi chuỗi UI nằm ở đây, bơm vào Application.Resources.
-    /// - Label trong XAML dùng {DynamicResource key} → đổi ngôn ngữ là TỰ CẬP NHẬT ngay.
-    /// - Chuỗi động trong code lấy qua Localization.T(key) + string.Format.
-    /// - Lựa chọn được lưu ở %AppData%\HyperLAN\lang.cfg cho lần mở sau.
+    /// Runtime EN/VI localization. Principle: one source of strings; XAML binds via DynamicResource,
+    /// code uses T(key) / Pick(vi, en). The choice persists in %AppData%\HyperLAN\lang.cfg.
     /// </summary>
     public static class Localization
     {
@@ -20,10 +17,10 @@ namespace networkApp
 
         private static readonly string ConfigPath = Path.Combine(AppProfile.RootDataDir, "lang.cfg");
 
-        // key → (tiếng Việt, English)
+        // key → (Vietnamese, English)
         private static readonly Dictionary<string, (string vi, string en)> Strings = new()
         {
-            // Nút chuyển ngôn ngữ hiển thị NGÔN NGỮ SẼ CHUYỂN SANG
+            // The toggle shows the language it switches TO
             ["L_LangToggle"] = ("EN", "VI"),
 
             // ---- Sidebar ----
@@ -56,8 +53,8 @@ namespace networkApp
                                    "Messages and files are end-to-end encrypted with AES-256-GCM.\nSession keys come from ephemeral ECDH — they never cross the network."),
             ["L_Feat1"] = ("🔍  Tự phát hiện máy trong LAN (broadcast + multicast trên mọi card mạng)",
                            "🔍  Zero-config discovery (broadcast + multicast on every interface)"),
-            ["L_Feat2"] = ("🔐  ECDHE P-256 + ECDSA + AES-256-GCM, Perfect Forward Secrecy",
-                           "🔐  ECDHE P-256 + ECDSA + AES-256-GCM, Perfect Forward Secrecy"),
+            ["L_Feat2"] = ("🔐  Hybrid hậu lượng tử ECDHE + ML-KEM-768, AES-256-GCM, khóa danh tính trong TPM",
+                           "🔐  Post-quantum hybrid ECDHE + ML-KEM-768, AES-256-GCM, TPM-backed identity"),
             ["L_Feat3"] = ("⏯  Truyền file tự resume khi rớt mạng, kiểm SHA-256 đầu-cuối",
                            "⏯  File transfers auto-resume after drops, end-to-end SHA-256 check"),
             ["L_Feat4"] = ("🖱  Kéo-thả file vào đây (hoặc Ctrl+V) để gửi", "🖱  Drag & drop (or Ctrl+V) files here to send"),
@@ -67,8 +64,8 @@ namespace networkApp
             ["L_FileTooltip"] = ("Gửi file (bên kia sẽ được hỏi trước khi nhận)",
                                  "Send files (the receiver is asked before accepting)"),
             ["L_DropHere"] = ("Thả để gửi file", "Drop to send"),
-            ["L_SecureSub"] = ("🔒 Mã hóa đầu-cuối · ECDHE-P256 · AES-256-GCM · PFS · phiên {0}",
-                               "🔒 End-to-end encrypted · ECDHE-P256 · AES-256-GCM · PFS · session {0}"),
+            ["L_SecureSub"] = ("🔒 Mã hóa đầu-cuối · {1} · AES-256-GCM · PFS · phiên {0}",
+                               "🔒 End-to-end encrypted · {1} · AES-256-GCM · PFS · session {0}"),
             ["L_OnlineSub"] = ("Online — phiên mã hóa sẽ được thiết lập khi bạn gửi",
                                "Online — an encrypted session is set up when you send"),
             ["L_OfflineSub"] = ("Offline — tin nhắn sẽ được gửi khi kết nối lại được",
@@ -83,7 +80,7 @@ namespace networkApp
             ["L_Unverify"] = ("Bỏ xác minh", "Remove verification"),
             ["L_You"] = ("Bạn", "You"),
 
-            // ---- Trạng thái / thông báo ----
+            // ---- Status ----
             ["L_StatusReady"] = ("Sẵn sàng", "Ready"),
             ["L_Scanning"] = ("Đang quét mạng…", "Scanning…"),
             ["L_ScanDone"] = ("Quét xong: {0} thiết bị online", "Scan complete: {0} device(s) online"),
@@ -109,7 +106,7 @@ namespace networkApp
             ["L_ChooseFile"] = ("Chọn file để gửi", "Choose files to send"),
             ["L_Fatal"] = ("Lỗi không mong muốn", "Unexpected error"),
 
-            // ---- Truyền file ----
+            // ---- Transfers ----
             ["L_Accept"] = ("Nhận", "Accept"),
             ["L_Decline"] = ("Từ chối", "Decline"),
             ["L_Cancel"] = ("Hủy", "Cancel"),
@@ -143,7 +140,7 @@ namespace networkApp
             ["L_SentStatus"] = ("Đã giao {0}", "Delivered {0}"),
             ["L_RecvStatus"] = ("Đã nhận {0}", "Received {0}"),
 
-            // ---- Điều hướng ----
+            // ---- Navigation ----
             ["N_Chat"] = ("Trò chuyện", "Chat"),
             ["N_Security"] = ("An ninh", "Security"),
 
@@ -163,7 +160,7 @@ namespace networkApp
             ["S_CardLan"] = ("THIẾT BỊ TRONG LAN", "LAN DEVICES"),
             ["S_CardMonitor"] = ("GIÁM SÁT ARP", "ARP MONITOR"),
             ["S_CardLab"] = ("ATTACK LAB", "ATTACK LAB"),
-            ["S_CardProtocol"] = ("GIAO THỨC HLC2", "HLC2 PROTOCOL"),
+            ["S_CardProtocol"] = ("GIAO THỨC HLC3", "HLC3 PROTOCOL"),
             ["S_Events"] = ("Nhật ký sự kiện an ninh", "Security event log"),
             ["S_NoEvents"] = ("Chưa có sự kiện nào. Giám sát ARP chạy nền mỗi 4 giây.", "No events yet. The ARP monitor runs every 4 seconds."),
             ["S_NotRun"] = ("chưa chạy", "not run"),
@@ -183,16 +180,25 @@ namespace networkApp
             ["S_Listeners"] = ("Cổng đang lắng nghe", "Listening sockets"),
             ["S_OnlyExposed"] = ("Chỉ hiện cổng lộ ra mạng", "Exposed only"),
 
-            ["S_InspIntro"] = ("Mọi record HLC2 vào/ra máy này theo thời gian thực. Bật \"Góc nhìn kẻ nghe lén\" để thấy đúng những gì Wireshark thấy.",
-                               "Every HLC2 record entering/leaving this machine, live. Toggle \"Eavesdropper view\" to see exactly what Wireshark sees."),
+            ["S_InspIntro"] = ("Mọi record HLC3 vào/ra máy này theo thời gian thực. Bật \"Góc nhìn kẻ nghe lén\" để thấy đúng những gì Wireshark thấy.",
+                               "Every HLC3 record entering/leaving this machine, live. Toggle \"Eavesdropper view\" to see exactly what Wireshark sees."),
             ["S_Capture"] = ("Ghi", "Capture"),
             ["S_Eavesdrop"] = ("Góc nhìn kẻ nghe lén", "Eavesdropper view"),
             ["S_Clear"] = ("Xóa", "Clear"),
-            ["S_InspHint"] = ("Gửi một tin nhắn hoặc file cho peer để thấy bắt tay ECDHE, chữ ký ECDSA và các record AES-GCM.",
-                              "Send a message or file to a peer to watch the ECDHE handshake, ECDSA signature and AES-GCM records."),
+            ["S_InspHint"] = ("Gửi một tin nhắn hoặc file cho peer để thấy bắt tay hybrid ECDHE + ML-KEM, chữ ký ECDSA và các record AES-GCM.",
+                              "Send a message or file to a peer to watch the hybrid ECDHE + ML-KEM handshake, ECDSA signature and AES-GCM records."),
 
-            ["S_LabIntro"] = ("Tự tấn công chính giao thức của app bằng proxy MITM trên 127.0.0.1 — 13 đòn kinh điển, mỗi đòn có bằng chứng đo được. Chạy cô lập, không ảnh hưởng phiên thật.",
-                              "Attack the app's own protocol through a MITM proxy on 127.0.0.1 — 13 classic attacks, each with measured evidence. Fully isolated from real sessions."),
+            ["S_LabIntro"] = ("Tự tấn công chính giao thức của app bằng proxy MITM trên 127.0.0.1 — 19 kịch bản, mỗi kịch bản có bằng chứng đo được (kèm nhóm đối chứng khi cần). Chạy cô lập, không ảnh hưởng phiên thật.",
+                              "Attack the app's own protocol through a MITM proxy on 127.0.0.1 — 19 scenarios, each with measured evidence (with control runs where meaningful). Fully isolated from real sessions."),
+
+            ["S_Posture"] = ("CẤU HÌNH MẬT MÃ", "CRYPTOGRAPHIC POSTURE"),
+            ["S_Policies"] = ("CHÍNH SÁCH", "POLICIES"),
+            ["S_Lockdown"] = ("Lockdown (zero-trust)", "Lockdown (zero trust)"),
+            ["S_LockdownTip"] = ("Chỉ nhận kết nối từ danh tính đã xác minh safety number.", "Accept only identities verified by safety number."),
+            ["S_RequirePq"] = ("Bắt buộc hậu lượng tử", "Require post-quantum"),
+            ["S_RequirePqTip"] = ("Từ chối phiên không có ML-KEM (chống thu-trước-giải-mã-sau).", "Refuse sessions without ML-KEM (harvest-now-decrypt-later)."),
+            ["S_Canary"] = ("Cổng mồi (canary)", "Canary ports"),
+            ["S_CanaryTip"] = ("Mở cổng giả 21/23/3306/5900/6379… — ai chạm vào là báo động.", "Decoy 21/23/3306/5900/6379… — any touch raises an alert."),
             ["S_RunLab"] = ("Chạy toàn bộ tấn công", "Run all attacks"),
             ["S_Defense"] = ("Phòng thủ", "Defense"),
             ["S_Evidence"] = ("Bằng chứng", "Evidence"),
@@ -204,7 +210,7 @@ namespace networkApp
             ["S_Run"] = ("Chạy", "Run"),
             ["S_NoPeers"] = ("(chưa có phiên nào đang mở)", "(no active sessions)"),
 
-            // ---- An ninh ----
+            // ---- Identity warnings ----
             ["L_KeyChangedChat"] = ("⚠ CẢNH BÁO: tên máy \"{0}\" trước đây thuộc danh tính {1}, nay là {2}!",
                                     "⚠ WARNING: the name \"{0}\" used to belong to identity {1}, now it is {2}!"),
             ["L_KeyChangedTitle"] = ("Cảnh báo an ninh", "Security warning"),
@@ -219,7 +225,7 @@ namespace networkApp
                                  "First time seeing this identity — compare safety numbers to be sure"),
         };
 
-        /// <summary>Gọi MỘT LẦN ở đầu MainWindow, trước InitializeComponent.</summary>
+        /// <summary>Call once, before InitializeComponent.</summary>
         public static void Initialize()
         {
             string code = VI;
@@ -231,7 +237,7 @@ namespace networkApp
                     if (saved is VI or EN) code = saved;
                 }
             }
-            catch { /* cfg hỏng → mặc định VI */ }
+            catch { }
             Apply(code, persist: false);
         }
 
@@ -249,13 +255,13 @@ namespace networkApp
                 Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
                 File.WriteAllText(ConfigPath, code);
             }
-            catch { /* không lưu được cũng không sao */ }
+            catch { }
         }
 
-        /// <summary>Chọn chuỗi động theo ngôn ngữ hiện tại (dùng cho nội dung sinh ra lúc chạy: kết quả quét, cảnh báo...).</summary>
+        /// <summary>Runtime-generated text (scan results, alerts) in the current language.</summary>
         public static string Pick(string vi, string en) => Current == EN ? en : vi;
 
-        /// <summary>Lấy chuỗi cho code-behind: string.Format(Localization.T("key"), args...)</summary>
+        /// <summary>Static string lookup for code-behind.</summary>
         public static string T(string key)
             => Application.Current?.Resources[key] as string ?? key;
     }

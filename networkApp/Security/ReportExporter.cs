@@ -7,7 +7,7 @@ using System.Text;
 
 namespace networkApp.Security
 {
-    /// <summary>Xuất báo cáo kiểm định thành MỘT file HTML tự chứa (gửi email / in PDF được).</summary>
+    /// <summary>Single self-contained HTML report (email- and print-friendly).</summary>
     public static class ReportExporter
     {
         public static string Export(string folder, string machine, string fingerprint, HostAuditReport? host,

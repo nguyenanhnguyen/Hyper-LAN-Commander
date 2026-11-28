@@ -1,146 +1,103 @@
 # Hyper-LAN Commander
 
-> A LAN security workbench built on its own end-to-end encrypted protocol: zero-config peer discovery, authenticated messaging and resumable file transfer, plus a **Security Center** that audits the network, watches for ARP spoofing, inspects every packet, and **attacks its own protocol to prove the defenses work**.
->
-> WPF / .NET 8. Raw sockets, `System.Security.Cryptography` and Windows IP Helper API. No third-party networking or crypto libraries.
+**A post-quantum secure LAN workbench: encrypted peer-to-peer messaging and file transfer, plus a Security Center that audits the network, detects attacks, inspects every packet, and attacks its own protocol to prove the defenses.**
 
-*Bilingual UI (English / Vietnamese), switchable at runtime.*
-
-<!-- Screenshots:
-![Security Center – Attack Lab](docs/attack-lab.png)
-![Protocol Inspector – eavesdropper view](docs/inspector.png)
--->
+Windows 10/11 · .NET 8 · WPF · built only on OS cryptography (CNG, TPM 2.0, DPAPI). No third-party crypto or networking libraries.
 
 ---
 
-## What it does
+## Highlights
 
-### 🛡 Security Center (the main event)
+- **Hybrid post-quantum key exchange.** ECDHE-P256 + ML-KEM-768 (FIPS 203), the same construction as `SecP256r1MLKEM768` in TLS. The session stays secret if either primitive holds.
+- **Hardware-bound identity.** The ECDSA P-256 identity key is generated inside the TPM 2.0 and cannot be exported. DPAPI is the fallback.
+- **TLS 1.3-grade record layer.**
+  - AES-256-GCM with counter nonces and a separate key per direction.
+  - KeyUpdate ratchet every 64 MB or 10 minutes.
+  - Content type hidden and length padded.
+- **Authenticated discovery.** Every LAN announcement is signed and replay-protected.
+- **Zero trust.** Lockdown mode admits only identities whose safety number was verified.
+- **Measured, not claimed.** 19 live attacks against the protocol, 26 integration tests, all passing.
 
-| Module | What it shows | How it works |
+## Protocol (HLC3)
+
+| Layer | Mechanism | Reference |
 |---|---|---|
-| **Attack Lab** | 13 classic attacks run against the app's own protocol, each one **BLOCKED** with measured evidence | Two real nodes on `127.0.0.1` plus a record-aware MITM proxy that tampers, replays, drops, reorders, injects, swaps keys, downgrades, floods and fuzzes |
-| **Protocol Inspector** | Every HLC2 record entering or leaving the machine, live: handshake, key derivation, nonce counters, ciphertext | Trace hooks in the transport layer. *Eavesdropper view* shows only what Wireshark would see, plus a live ciphertext entropy meter |
-| **LAN Audit** | Hosts, MAC vendors, open services, risk rating with remediation advice | ICMP ping sweep → read the OS **ARP table** (finds hosts that block ping) → TCP connect scan of commonly abused ports → banner grab, HTTP `Server` / Basic-auth-over-HTTP, **TLS certificate checks** (expired, self-signed, TLS 1.0/1.1), **unauthenticated Redis** (`PING → +PONG`), Hyper-LAN peer fingerprinting |
-| **Threat Monitor** | Background IDS that raises alerts in a security event log | Polls the ARP table every 4 s: **gateway MAC change** (ARP spoofing), foreign MAC claiming the gateway IP (arpspoof/Bettercap signature), **proxy-ARP / client-isolation detection**, IP↔MAC ownership changes, new devices, gateway/DNS changes (rogue DHCP) |
-| **This Device** | Attack surface score (0–100) | Listening TCP/UDP sockets **with owning process** (`GetExtendedTcpTable`), Windows Firewall per profile, network category (Public/Private via `INetworkListManager`), Wi-Fi security (Open/WEP/TKIP/WPA2/WPA3) |
-| **Tools** | Ping, traceroute, DNS, **encrypted link test** | Traceroute via incrementing ICMP TTL. Link test measures RTT / RFC 3550 jitter / throughput *through* the AES-GCM channel |
-| **Report** | One self-contained HTML report | Device audit + LAN findings + Attack Lab evidence + event log |
+| Identity | ECDSA P-256, fingerprint = SHA-256(SPKI)[0..8], TPM-resident | FIDO2 / passkey model |
+| Key exchange | Ephemeral ECDHE-P256 ‖ ML-KEM-768, HKDF-SHA256 salted with the transcript hash | draft-ietf-tls-ecdhe-mlkem, FIPS 203 |
+| Authentication | Each side signs the full transcript (both Hellos + KEM ciphertext) | SIGMA, TLS 1.3 CertificateVerify |
+| Records | AES-256-GCM, implicit 64-bit counter nonce, header as AAD | TLS 1.3 record layer |
+| Rekey | One-way HKDF ratchet, old key erased | TLS 1.3 KeyUpdate |
+| Padding | `payload ‖ type ‖ zeros`, control traffic bucketed to 64 B and up | TLS 1.3 inner plaintext |
+| Trust | TOFU store, name-change warnings, 30-digit safety numbers | SSH known_hosts, Signal |
+| Discovery | ECDSA-signed UDP, ±5 min window, monotonic timestamps, per-IP rate and identity caps, every NIC | mDNS/SSDP + authentication |
 
-All audit features are **non-intrusive**: private and link-local ranges only (default /24, max /22), an explicit "I am authorized" consent box, no credential guessing, no exploit payloads.
+```
+I → R  Hello{IdI, EphI, NonceI, suites, ML-KEM ekI}
+R → I  Hello{IdR, EphR, NonceR, suites}
+R → I  Kem{ct}                         (ct, ss) = ML-KEM.Encaps(ekI)
+       th = SHA-256(helloI ‖ helloR ‖ ct);  keys = HKDF(salt = th, ECDH ‖ ss)
+I ↔ R  Sealed{Auth = ECDSA(th ‖ role)}   → key confirmation + mutual authentication
+```
 
-### 💬 Secure communication (the platform the security features run on)
+**Transport.**
+- Peers are addressed by fingerprint; IP addresses are only hints. Multiple addresses are raced with Happy Eyeballs (RFC 8305).
+- Two priority queues per connection keep chat at about 1 ms latency while a file transfer saturates the link.
+- A 3 s heartbeat plus TCP keepalive detects dead links.
+- Admission control runs before any cryptographic work: at most 16 unauthenticated connections per source IP (32 overall) and 30 handshakes per IP per 10 s. This stops floods, slowloris and attempts to exhaust the TPM.
 
-| Feature | Detail |
+**File transfer.**
+- Consent-first: no data byte moves before the receiver accepts.
+- `.part` files are bound to the file version, and writes use idempotent offsets.
+- Resume after a link drop is automatic and transparent to the user.
+- The receiver confirms the end-to-end SHA-256 of the whole file.
+- Received files are tagged with Mark-of-the-Web, so SmartScreen and Office Protected View still apply.
+- Remote file and host names are stripped of paths, DOS device names and bidi/format characters, which blocks the `invoice‮fdp.exe` extension-spoofing trick.
+
+## Security Center
+
+| Module | What it does |
 |---|---|
-| Zero-config discovery + presence | Announce/Query/Reply/Bye over **directed broadcast on every NIC + multicast + loopback**. Works on multi-homed machines (Hyper-V, VPN, VirtualBox, Wi-Fi + Ethernet) where `255.255.255.255` silently picks a single interface |
-| Identity, not address | Peers are keyed by **public-key fingerprint**. IP changes (DHCP, Wi-Fi → Ethernet) don't break sessions or transfers. Multiple addresses are raced with **Happy Eyeballs (RFC 8305)** |
-| HLC2 handshake | **ECDHE P-256 + ECDSA P-256 + HKDF-SHA256 + AES-256-GCM**: forward secrecy, mutual authentication, key confirmation, per-direction keys, counter nonces |
-| Prioritized multiplexing | Control frames (chat, ping, offers) always jump ahead of bulk file chunks, like HTTP/2 stream priority. Chat latency during a saturating transfer is about **1–2 ms** |
-| Consent-first transfers | No data byte moves until the receiver clicks *Accept* |
-| Self-healing resume | A link drop mid-transfer → auto-reconnect → offset resync → continue. Typically recovers in **under 2 s**, with no user action |
-| End-to-end integrity | **SHA-256** of the whole file is computed while streaming and confirmed by the receiver. `.part` files are bound to the file *version*, so a different file with the same name is never appended |
-| TOFU + safety numbers | Persistent `known_peers.json`. Warns when a known name shows up with a new key. Signal-style 30-digit **safety number** for out-of-band verification |
-| Liveness | 3 s heartbeat with RTT plus TCP keepalive. Dead peers are detected in about 12 s. Graceful `Bye` makes peers disappear instantly |
+| **Attack Lab** | Runs 19 attacks through a record-aware MITM proxy on loopback, isolated from real sessions |
+| **Protocol Inspector** | Live view of every record (handshake, KEM, nonce, key generation, padded size). An *eavesdropper view* shows only what is visible on the wire |
+| **LAN Audit** | ICMP sweep, ARP table, TCP connect scan. Probes check banners, TLS certificates and versions, SMBv1 (MS17-010 class), unauthenticated Redis, and Basic-auth over HTTP |
+| **Threat Monitor** | ARP-spoofing IDS: gateway MAC change, foreign MAC on the gateway IP, proxy-ARP detection, new devices, gateway or DNS changes |
+| **Canary ports** | Opt-in decoys on 21/23/1433/3306/5900/6379/9200. Any touch from another host raises an alert |
+| **This Device** | Listening sockets with owning process, firewall state per profile, network category, Wi-Fi security, CIS checks (LLMNR/NBT-NS, SMBv1, SMB signing, RDP/NLA) |
+| **Tools** | Ping, traceroute, DNS, and an encrypted link test (RTT, RFC 3550 jitter, throughput) |
+| **Report** | Single-file HTML report with findings, Attack Lab evidence and the event log |
 
----
+Audits are non-intrusive:
+- Only private and link-local ranges (default /24, maximum /22) are scanned.
+- An explicit authorization checkbox is required.
+- No credential guessing and no exploit payloads.
 
 ## Attack Lab results
 
-Measured on one machine (`dotnet run --project tests/HlcTests -- security`). All 13 attacks were blocked in about 15 s:
+All 19 attacks blocked in about 21 s (`dotnet run --project tests/HlcTests -- security`).
 
 | Attack | Defense | Evidence |
 |---|---|---|
-| Passive eavesdropping | AES-256-GCM on every record, packet type inside the ciphertext | 0 plaintext hits; ciphertext entropy ≈ 7.8 bits/byte; only `H` (public Hello) and `S` (sealed) records visible |
-| Bit-flip tampering | 128-bit GCM tag, fail-closed | Session terminated (`Tampered`); 0 corrupted messages accepted |
-| Replay | Implicit 64-bit counter nonce | Duplicate rejected; 0 duplicates delivered |
-| Deletion / reordering | Sequential nonces | Next record fails → detected |
-| Forged record injection | No key → no valid tag (2⁻¹²⁸) | Rejected |
-| **Active MITM key substitution** | Signed transcript salts the KDF | Both sides `AuthFailed`; 0 user bytes sent |
-| Impersonation (hijacked address, same name) | Identity = key fingerprint | `IdentityMismatch`; impostor received nothing |
-| Version downgrade | No fallback; version is in the signed transcript | `ProtocolError` |
-| 2 GB declared frame (memory DoS) | Length validated before allocation (Hello ≤ 4 KB, record ≤ 4 MB) | Closed in < 10 ms; Δalloc ≈ 50 KB |
-| Connection flood + Slowloris | ≤ 16 unauthenticated connections per IP, 64 total, 6 s handshake deadline | 24/40 refused instantly, legit user connected in ~5 ms, idle sockets dropped at 6 s |
-| Fuzzing (48 malformed streams) | Defensive parser, per-connection failure | 48/48 closed, service healthy |
-| **Forward secrecy** (both long-term keys stolen after recording) | Ephemeral ECDH keys destroyed after the handshake | 8 key-recovery attempts → 0 decryptions (the old v1 static-ECDH design would fall here) |
-
----
-
-## Architecture
-
-```
-┌──────────────────────────────── MainWindow (WPF) ─────────────────────────────────┐
-│  Chat · transfer cards · drag&drop          Security Center (6 tabs) · HTML report │
-└───────┬──────────────────┬────────────────────────┬───────────────────────────────┘
-        │                  │                        │
-┌───────▼───────┐ ┌────────▼─────────┐ ┌────────────▼───────────┐ ┌───────────────────┐
-│ Discovery     │ │ Messaging        │ │ FileTransfer           │ │ Security/         │
-│ UDP 8888      │ │ TCP 8889         │◀┤ consent · resume ·     │ │ LanScanner        │
-│ bcast+mcast   │ │ fingerprint-keyed│ │ SHA-256 · resync       │ │ ThreatMonitor     │
-│ presence/bye  │ │ priority queues  │ ├────────────────────────┤ │ HostAudit         │
-└───────────────┘ │ heartbeat/RTT    │◀┤ LinkTest (RTT/jitter/  │ │ SecurityLab+Proxy │
-                  │ Happy Eyeballs   │ │ throughput)            │ │ NetTools          │
-                  │ trace hooks ─────┼─┼────────────────────────┼─▶ Protocol Inspector│
-                  └────────┬─────────┘ └────────────────────────┘ │ NetNative (iphlp) │
-                  ┌────────▼─────────┐  ┌──────────────────────┐  └───────────────────┘
-                  │ SecureChannel    │  │ CryptoService        │  TrustStore (TOFU)
-                  │ HLC2 handshake,  │  │ ECDSA identity, DPAPI│  AppProfile (multi-
-                  │ CipherState      │  │ safety numbers       │  instance on 1 PC)
-                  └──────────────────┘  └──────────────────────┘
-```
-
-### HLC2 wire format
-
-```
-Record:  [1B type 'H'|'S'][4B LE length][body]
-Hello:   JSON { P:"HLC", V:2, Id:<ECDSA SPKI>, Eph:<ECDH SPKI>, Nonce:<32B>, Name, Port, Instance }   (plaintext)
-Sealed:  AES-256-GCM( [1B inner type][payload] ) ‖ 16B tag     nonce = 0⁴ ‖ counter⁸, AAD = 5-byte header
-```
-
-### Handshake (SIGMA / TLS 1.3 style, 1-RTT, both sides send at once)
-
-```
-A ── Hello{IdA, EphA, NonceA} ──▶ B        th  = SHA-256(helloInitiator ‖ helloResponder)
-A ◀── Hello{IdB, EphB, NonceB} ── B        Z   = ECDH(EphA, EphB)      (ephemeral keys destroyed right after)
-                                           k_i2r, k_r2i = HKDF-SHA256(salt = th, Z)
-A ── Sealed{Auth: SigA(th‖'I')} ──▶ B      B verifies with IdA → it really is A
-A ◀── Sealed{Auth: SigB(th‖'R')} ── B      A verifies with IdB → it really is B
-```
-
-### File transfer
-
-```
-Sender                                     Receiver
-  ── FileOffer {id, name, size, versionKey} ─▶  Accept / Decline card
-  ◀─ FileAccept {id, offset} ─────────────────  offset = length of the version-bound .part
-  ── FileChunk {id, offset, data} × N ───────▶  written only if offset == bytes held (idempotent)
-  ◀─ FileAccept {id, held}   (resync) ────────  on gap / reconnect: "rewind to here"
-  ── FileComplete {id, SHA-256} ─────────────▶  compare hash → rename .part
-  ◀─ FileResult {id, OK | mismatch} ──────────  sender shows "Delivered ✓ verified"
-```
-
----
-
-## Threat model
-
-| Threat | Mitigation |
-|---|---|
-| Eavesdropping on shared Wi-Fi | AES-256-GCM. Packet types hidden. Only record size and timing are visible |
-| Tampering / replay / reorder / deletion | GCM tag + implicit counter nonce + header as AAD → fail-closed |
-| Active MITM during key exchange | Ephemeral ECDH authenticated by ECDSA signatures over the full transcript |
-| ARP / DNS spoofing redirecting a known peer | Fingerprint check after the handshake (`IdentityMismatch`), plus the ARP monitor alerts |
-| Compromise of long-term keys later | Forward secrecy (ECDHE). Identity key wrapped with Windows **DPAPI** at rest |
-| Key change at a known name | Persistent TOFU store + warning + safety-number verification |
-| Path traversal / DOS device names in file names | Strip all path components, invalid characters, `CON`/`NUL`/`COMx`… |
-| Disk exhaustion | Writes capped at the accepted size; free-space check before accepting |
-| Memory DoS, flood, slowloris | Length checked before allocation; per-IP pending cap; handshake deadline |
-| Unsolicited files | Consent-first: zero data bytes before *Accept* |
-
----
+| Passive eavesdropping | AEAD on every record | 0 plaintext hits, entropy ≈ 7.9 bits/byte |
+| Traffic analysis (message length) | Bucket padding | Chat of 1–44 chars and heartbeats → 1 wire size (85 B) |
+| Bit-flip, replay, deletion, reordering, injection | GCM tag and counter nonce | Session closed, 0 corrupted or duplicate messages |
+| Active MITM key substitution | Signed transcript | `AuthFailed` on both sides, 0 user bytes sent |
+| Impersonation (hijacked address, same name) | Fingerprint check | `IdentityMismatch`, impostor received nothing |
+| Version downgrade | No fallback, signed transcript | `ProtocolError` |
+| **Post-quantum downgrade** (ML-KEM stripped in both directions) | Suites inside the signed transcript | `AuthFailed`, no classical session established |
+| **Harvest-now-decrypt-later** (attacker is given the ECDH secret) | Hybrid ML-KEM | Control session (ECDH only): decrypted. Hybrid session: 0 bytes recovered |
+| Forward secrecy (both long-term keys stolen) | Ephemeral secrets only | 16 key-recovery attempts, 0 succeeded |
+| Discovery spoofing and replay | Signed, fresh, monotonic packets | 6/6 forged packets dropped |
+| Sybil flood (200 validly signed fake peers) | 4 identities per IP, 256 total, per-IP packet rate limit before verification | 200 fakes → 4 listed |
+| Zero-trust lockdown | Allowlist after authentication | Unverified peer refused; admitted once verified |
+| Oversized frames (2 GB) | Length checked before allocation | Closed in < 10 ms, Δalloc < 0.3 MB |
+| Connection flood + slowloris | Per-IP cap and handshake deadline | 24/40 refused, legitimate user served in 5 ms |
+| Fuzzing (48 malformed streams) | Defensive parser | 48/48 closed, service healthy |
 
 ## Getting started
 
-**Requirements:** Windows 10/11 and the .NET SDK 8 or newer. The project targets `net8.0-windows` (LTS) and rolls forward to newer runtimes.
+**Requirements:**
+- Windows 10/11 and .NET SDK 8 or newer.
+- ML-KEM needs Windows 11 24H2 or later. Older systems negotiate classical ECDHE automatically.
 
 ```bash
 git clone https://github.com/<your-username>/Hyper-LAN-Commander.git
@@ -148,66 +105,34 @@ cd Hyper-LAN-Commander/networkApp
 dotnet run
 ```
 
-On first launch, allow the Windows Firewall prompt (UDP 8888 + TCP 8889).
-
-**Try it on one PC:** start the app twice. The second window automatically uses its own profile, identity and port, and the two discover each other within a second.
-
-**Resume demo:** send a large file, toggle Wi-Fi mid-transfer, and watch the card go *Paused → Transferring* by itself.
-
-**Security demo:** open **Security → Attack Lab → Run all attacks**, then **Protocol Inspector**, tick *Eavesdropper view*, and send a chat message.
-
-Optional environment variables: `HLC_PROFILE` (force a profile), `HLC_PORT` (TCP port), `HLC_NAME` (display name).
-
-### Tests
+- Allow the firewall prompt on first launch (UDP 8888, TCP 8889).
+- Start the app twice to get two independent identities on one PC; they discover each other within a second.
+- Optional environment variables: `HLC_PROFILE`, `HLC_PORT`, `HLC_NAME`, `HLC_NO_TPM=1`.
 
 ```bash
-dotnet run --project tests/HlcTests              # 17 protocol/transfer integration tests (real sockets)
-dotnet run --project tests/HlcTests -- security  # Attack Lab, host audit, ARP table, link test
+dotnet run --project tests/HlcTests              # 26 integration tests (real sockets, real crypto)
+dotnet run --project tests/HlcTests -- security  # Attack Lab, host audit, ARP, LAN probe, link test
 ```
-
-These cover the handshake, simultaneous-connect tie-break, garbage/slowloris clients, a 96 MB transfer with SHA-256, chat latency under load, connection kill mid-transfer, version-bound `.part` files, cancel/resume, decline, a tampering proxy, graceful shutdown, discovery, legacy key migration and file-name sanitization.
-
----
 
 ## Project structure
 
 ```
 networkApp/
-├── MainWindow.xaml(.cs)          # chat UI + orchestration
-├── UI/
-│   ├── SecurityCenterView.xaml   # Security Center (6 tabs)
-│   ├── ViewModels.cs             # peers, chat, transfer cards
-│   └── SecurityViewModels.cs     # audit / inspector / lab rows, converters
-├── Networking/
-│   ├── Protocol.cs               # record framing, packet types
-│   └── SecureChannel.cs          # HLC2 handshake, CipherState (AES-GCM + counter nonce)
-├── Services/
-│   ├── MessagingService.cs       # sessions, priority writer, heartbeat, Happy Eyeballs, tracing
-│   ├── DiscoveryService.cs       # multi-NIC broadcast + multicast presence
-│   ├── FileTransferService.cs    # consent, resume, resync, SHA-256
-│   ├── CryptoService.cs          # ECDSA identity, DPAPI, safety numbers
-│   ├── TrustStore.cs             # persistent TOFU
-│   └── AppProfile.cs             # per-instance data dirs / ports
-└── Security/
-    ├── SecurityLab.cs            # Attack Lab + record-aware MITM proxy
-    ├── LanScanner.cs             # sweep → ARP → port scan → service probes
-    ├── ThreatMonitor.cs          # ARP spoofing / proxy-ARP / rogue DHCP detection
-    ├── HostAudit.cs              # listeners + firewall + network category + Wi-Fi
-    ├── NetTools.cs               # ping, traceroute, DNS, encrypted link test
-    ├── NetNative.cs              # iphlpapi P/Invoke (ARP table, socket owners)
-    ├── Knowledge.cs              # port risk catalogue, OUI vendors
-    ├── SecurityLog.cs            # event log (SIEM-style)
-    └── ReportExporter.cs         # HTML report
-tests/HlcTests/                   # integration + security test runner
+├── Networking/   Protocol · SecureChannel (HLC3 handshake, CipherState) · MlKem (CNG) · TextGuard · RateLimiter
+├── Services/     Messaging · Discovery · FileTransfer · Crypto (TPM/DPAPI identity) · TrustStore · AppProfile
+├── Security/     SecurityLab · LanScanner · ThreatMonitor · CanaryService · HostAudit · NetTools
+│                 SecurityPolicy · SecurityLog · ReportExporter · Knowledge · NetNative (iphlpapi)
+├── UI/           SecurityCenterView · view models
+└── MainWindow    chat, transfers, orchestration
+tests/HlcTests/   integration and security test runner
 ```
 
-## Limitations and roadmap
+## Limitations
 
-- Record sizes and timing are visible to an observer (no padding or traffic shaping yet).
-- The ARP monitor needs one clean baseline. Poisoning that is already active when the app starts can only be flagged as ambiguous.
-- On Windows 11 24H2 or newer, reading the Wi-Fi security mode needs Location permission (the app explains how to enable it).
-- Discovery cannot cross Wi-Fi client isolation. The Threat Monitor detects and explains this case.
-- Roadmap: SMBv1 / weak-cipher TLS probing, PCAP export from the Inspector, ARP-spoof active verification, remote shell over HLC2.
+- Record timing and bulk sizes remain observable. There is no cover traffic.
+- Authentication is classical (ECDSA). A post-quantum signature (ML-DSA) is unnecessary against harvest-now-decrypt-later, and is planned once peers can rely on it.
+- The ARP monitor needs a clean baseline. Poisoning that is already active at startup can only be flagged by comparison with the router's label.
+- Discovery cannot cross Wi-Fi client isolation. This is detected and explained.
 
 ## License
 

@@ -15,14 +15,11 @@ namespace networkApp.Security
 
     public sealed record ListeningSocket(string Protocol, IPAddress Address, int Port, int Pid, string ProcessName)
     {
-        /// <summary>Lắng nghe trên mọi card mạng (0.0.0.0 / ::) = ai trong mạng cũng chạm tới được.</summary>
+        /// <summary>Bound to all interfaces (0.0.0.0 / ::) — reachable from the network.</summary>
         public bool IsExposed => !IPAddress.IsLoopback(Address);
     }
 
-    /// <summary>
-    /// Gọi thẳng IP Helper API của Windows (iphlpapi.dll) — cùng nguồn dữ liệu với `arp -a`
-    /// và `netstat -ano`, nhưng không phải chạy/parse tiến trình ngoài và KHÔNG cần quyền admin.
-    /// </summary>
+    /// <summary>Windows IP Helper API (iphlpapi.dll): same data as `arp -a` / `netstat -ano`, no process spawning, no elevation.</summary>
     public static class NetNative
     {
         private const int AF_INET = 2, AF_INET6 = 23;
@@ -43,7 +40,7 @@ namespace networkApp.Security
 
         private delegate int TableFn(IntPtr buf, ref int size);
 
-        /// <summary>Gọi một hàm "bảng" của iphlpapi theo mẫu chuẩn: hỏi kích thước → cấp phát → gọi lại.</summary>
+        /// <summary>Standard iphlpapi table pattern: query size → allocate → call (retry if the table grew).</summary>
         private static T WithTable<T>(TableFn fn, Func<IntPtr, T> parse, T empty)
         {
             int size = 0;
@@ -51,7 +48,7 @@ namespace networkApp.Security
             if (rc != ERROR_INSUFFICIENT_BUFFER && rc != 0) return empty;
             for (int attempt = 0; attempt < 4; attempt++)
             {
-                size += 4096; // bảng có thể lớn lên giữa 2 lần gọi
+                size += 4096; // the table may grow between calls
                 IntPtr buf = Marshal.AllocHGlobal(size);
                 try
                 {
@@ -66,7 +63,7 @@ namespace networkApp.Security
 
         // ================= ARP =================
 
-        /// <summary>Bảng ARP (IPv4 → MAC) của OS. MIB_IPNETROW = 24 byte.</summary>
+        /// <summary>OS ARP cache (IPv4 → MAC). MIB_IPNETROW = 24 bytes.</summary>
         public static List<ArpEntry> GetArpTable()
         {
             return WithTable((IntPtr b, ref int s) => GetIpNetTable(b, ref s, true), buf =>
@@ -90,7 +87,7 @@ namespace networkApp.Security
             }, new List<ArpEntry>());
         }
 
-        // ================= Socket đang lắng nghe + tiến trình =================
+        // ================= Listening sockets + owning process =================
 
         public static List<ListeningSocket> GetListeners()
         {
@@ -151,7 +148,7 @@ namespace networkApp.Security
             return new IPAddress(b);
         }
 
-        /// <summary>Cổng nằm ở 2 byte thấp theo network byte order.</summary>
+        /// <summary>Port is in the low 2 bytes, network byte order.</summary>
         private static int Port(int raw) => ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF);
     }
 }

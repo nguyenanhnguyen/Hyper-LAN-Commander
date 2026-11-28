@@ -15,11 +15,10 @@ namespace networkApp.Security
         DateTime Time,
         IReadOnlyList<AuditFinding> Findings,
         IReadOnlyList<ListeningSocket> Listeners,
-        IReadOnlyDictionary<string, bool?> Firewall,     // Domain / Private / Public → bật?
+        IReadOnlyDictionary<string, bool?> Firewall,
         IReadOnlyList<(string Name, string Category)> Networks,
         WifiInfo? Wifi)
     {
-        /// <summary>Điểm 0–100: trừ theo mức độ nghiêm trọng của từng phát hiện.</summary>
         public int Score => Math.Max(0, 100 - Findings.Sum(f => f.Severity switch
         {
             Severity.Critical => 30, Severity.High => 15, Severity.Medium => 7, Severity.Low => 2, _ => 0,
@@ -27,15 +26,15 @@ namespace networkApp.Security
     }
 
     /// <summary>
-    /// Tự kiểm định MÁY NÀY — "bề mặt tấn công" nhìn từ trong LAN:
-    ///  • Mọi cổng TCP/UDP đang lắng nghe + tiến trình sở hữu (iphlpapi), đánh dấu cổng nguy hiểm lộ ra ngoài.
-    ///  • Windows Firewall theo từng profile (Domain/Private/Public) — đọc registry, không cần admin.
-    ///  • Loại mạng đang kết nối (Public/Private) qua COM NetworkListManager.
-    ///  • Bảo mật Wi-Fi đang dùng: Open / WEP / WPA-TKIP / WPA2 / WPA3 (netsh wlan).
+    /// Local attack-surface audit, read-only, no elevation required.
+    /// Covers: listening sockets with owning process, firewall per profile, network category,
+    /// Wi-Fi security, and CIS-benchmark controls that matter on a LAN (LLMNR/NBT-NS, SMBv1,
+    /// SMB signing, RDP/NLA). Principle: every finding states the risk and the fix.
     /// </summary>
     public static class HostAudit
     {
         private const string LocationBlocked = "<location-permission-required>";
+        private static string P(string vi, string en) => Localization.Pick(vi, en);
 
         public static HostAuditReport Run()
         {
@@ -51,25 +50,25 @@ namespace networkApp.Security
             foreach (var (profile, on) in fw)
                 if (on == false)
                     findings.Add(new AuditFinding(profile == "Public" ? Severity.Critical : Severity.High,
-                        Localization.Pick($"Windows Firewall TẮT ở profile {profile}", $"Windows Firewall is OFF for the {profile} profile"),
-                        Localization.Pick("Mọi dịch vụ đang lắng nghe đều lộ cho cả mạng. Bật lại trong Windows Security → Firewall.",
-                                          "Every listening service is reachable by the whole network. Re-enable it in Windows Security → Firewall.")));
+                        P($"Windows Firewall TẮT ở profile {profile}", $"Windows Firewall is OFF for the {profile} profile"),
+                        P("Mọi dịch vụ đang lắng nghe đều lộ cho cả mạng. Bật lại trong Windows Security → Firewall.",
+                          "Every listening service is reachable by the whole network. Re-enable it in Windows Security → Firewall.")));
 
-            // ---------- Loại mạng ----------
+            // ---------- Network category ----------
             var networks = ConnectedNetworks();
             string[] publicHints = { "free", "guest", "cafe", "coffee", "hotel", "airport", "public" };
             foreach (var (name, cat) in networks)
             {
                 if (cat == "Private" && publicHints.Any(h => name.Contains(h, StringComparison.OrdinalIgnoreCase)))
                     findings.Add(new AuditFinding(Severity.Medium,
-                        Localization.Pick($"Mạng \"{name}\" đang được tin cậy (Private)", $"Network \"{name}\" is trusted (Private)"),
-                        Localization.Pick("Tên mạng giống Wi-Fi công cộng — nên đặt Public để Windows chặn chia sẻ/khám phá.",
-                                          "Looks like public Wi-Fi — set it to Public so Windows blocks sharing/discovery.")));
+                        P($"Mạng \"{name}\" đang được tin cậy (Private)", $"Network \"{name}\" is trusted (Private)"),
+                        P("Tên mạng giống Wi-Fi công cộng — nên đặt Public để Windows chặn chia sẻ/khám phá.",
+                          "Looks like public Wi-Fi — set it to Public so Windows blocks sharing/discovery.")));
                 else if (cat == "Public")
                     findings.Add(new AuditFinding(Severity.Info,
-                        Localization.Pick($"Mạng \"{name}\" ở chế độ Public", $"Network \"{name}\" is set to Public"),
-                        Localization.Pick("Tốt cho Wi-Fi không tin cậy. Lưu ý: Windows Firewall có thể chặn kết nối ĐẾN của Hyper-LAN trên mạng Public nếu bạn chỉ cho phép ở Private.",
-                                          "Good for untrusted Wi-Fi. Note: Windows Firewall may block INBOUND Hyper-LAN connections on Public networks if the app is only allowed on Private.")));
+                        P($"Mạng \"{name}\" ở chế độ Public", $"Network \"{name}\" is set to Public"),
+                        P("Phù hợp cho Wi-Fi không tin cậy. Firewall có thể chặn kết nối ĐẾN của Hyper-LAN nếu app chỉ được phép ở Private.",
+                          "Right for untrusted Wi-Fi. The firewall may block INBOUND Hyper-LAN connections if the app is only allowed on Private.")));
             }
 
             // ---------- Wi-Fi ----------
@@ -77,9 +76,9 @@ namespace networkApp.Security
             if (wifi?.Authentication == LocationBlocked)
             {
                 findings.Add(new AuditFinding(Severity.Info,
-                    Localization.Pick("Không đọc được cấu hình bảo mật Wi-Fi", "Wi-Fi security settings unavailable"),
-                    Localization.Pick("Từ Windows 11 24H2, netsh wlan cần quyền Vị trí: Settings → Privacy & security → Location → bật cho ứng dụng desktop.",
-                                      "Since Windows 11 24H2, netsh wlan needs Location access: Settings → Privacy & security → Location → allow desktop apps.")));
+                    P("Không đọc được cấu hình bảo mật Wi-Fi", "Wi-Fi security settings unavailable"),
+                    P("Windows 11 24H2+ yêu cầu quyền Vị trí cho netsh wlan: Settings → Privacy & security → Location.",
+                      "Windows 11 24H2+ requires Location access for netsh wlan: Settings → Privacy & security → Location.")));
                 wifi = null;
             }
             if (wifi is not null)
@@ -87,61 +86,142 @@ namespace networkApp.Security
                 string a = wifi.Authentication.ToUpperInvariant(), c = wifi.Cipher.ToUpperInvariant();
                 if (a.Contains("OPEN") || c == "NONE")
                     findings.Add(new AuditFinding(Severity.Critical,
-                        Localization.Pick($"Wi-Fi \"{wifi.Ssid}\" KHÔNG mã hóa", $"Wi-Fi \"{wifi.Ssid}\" is UNENCRYPTED"),
-                        Localization.Pick("Ai trong tầm sóng cũng bắt được gói tin của bạn. App này vẫn an toàn nhờ E2E, nhưng các ứng dụng khác thì không.",
-                                          "Anyone in range can capture your packets. This app stays safe thanks to E2E — other apps may not.")));
+                        P($"Wi-Fi \"{wifi.Ssid}\" KHÔNG mã hóa", $"Wi-Fi \"{wifi.Ssid}\" is UNENCRYPTED"),
+                        P("Ai trong tầm sóng cũng bắt được gói tin. Hyper-LAN vẫn an toàn nhờ E2E; các ứng dụng khác thì không.",
+                          "Anyone in range can capture traffic. Hyper-LAN stays safe (E2E); other apps may not.")));
                 else if (c.Contains("WEP") || a.Contains("WEP"))
                     findings.Add(new AuditFinding(Severity.Critical, "WEP",
-                        Localization.Pick("WEP bị bẻ trong vài phút (tấn công FMS/PTW). Đổi sang WPA2/WPA3.", "WEP is crackable in minutes (FMS/PTW). Switch to WPA2/WPA3.")));
+                        P("WEP bị bẻ trong vài phút (FMS/PTW). Chuyển sang WPA2/WPA3.", "WEP is crackable in minutes (FMS/PTW). Switch to WPA2/WPA3.")));
                 else if (c.Contains("TKIP"))
                     findings.Add(new AuditFinding(Severity.High, "WPA-TKIP",
-                        Localization.Pick("TKIP đã lỗi thời — đặt router dùng AES/CCMP.", "TKIP is deprecated — configure the router for AES/CCMP.")));
+                        P("TKIP đã lỗi thời — cấu hình router dùng AES/CCMP.", "TKIP is deprecated — configure the router for AES/CCMP.")));
                 else if (a.Contains("WPA2") && !a.Contains("WPA3"))
-                    findings.Add(new AuditFinding(Severity.Low, "WPA2",
-                        Localization.Pick("WPA2-PSK dễ bị dò mật khẩu offline nếu mật khẩu yếu (bắt handshake). WPA3-SAE chống được.",
-                                          "WPA2-PSK allows offline password cracking from a captured handshake if the password is weak. WPA3-SAE prevents it.")));
+                    findings.Add(new AuditFinding(Severity.Low, "WPA2-PSK",
+                        P("Mật khẩu yếu có thể bị dò offline từ handshake bắt được. WPA3-SAE chống được.",
+                          "Weak passphrases can be cracked offline from a captured handshake. WPA3-SAE prevents this.")));
             }
 
-            // ---------- Cổng đang lắng nghe ----------
+            // ---------- Listening sockets ----------
             var listeners = NetNative.GetListeners();
-            var exposedTcp = listeners.Where(l => l.Protocol.StartsWith("TCP") && l.IsExposed)
-                                      .GroupBy(l => l.Port).Select(g => g.First()).ToList();
-            foreach (var l in exposedTcp)
+            bool fwOn = fw.Values.All(v => v != false);
+            foreach (var l in listeners.Where(l => l.Protocol.StartsWith("TCP") && l.IsExposed).GroupBy(l => l.Port).Select(g => g.First()))
             {
                 var info = Knowledge.Describe(l.Port);
                 if (info.Service == "?" || info.Risk < Severity.Medium) continue;
-                bool fwOn = fw.Values.All(v => v != false);
-                var sev = fwOn ? (Severity)Math.Max((int)Severity.Low, (int)info.Risk - 1) : info.Risk; // firewall bật → giảm 1 bậc
+                var sev = fwOn ? (Severity)Math.Max((int)Severity.Low, (int)info.Risk - 1) : info.Risk; // firewall on → one level lower
                 findings.Add(new AuditFinding(sev,
-                    Localization.Pick($"Máy này mở {info.Service} (TCP {l.Port}) cho cả mạng", $"This machine exposes {info.Service} (TCP {l.Port})"),
-                    $"{l.ProcessName} (PID {l.Pid}) · {Localization.Pick(info.WhyVi, info.WhyEn)}"));
+                    P($"Máy này mở {info.Service} (TCP {l.Port}) cho cả mạng", $"This machine exposes {info.Service} (TCP {l.Port})"),
+                    $"{l.ProcessName} (PID {l.Pid}) · {P(info.WhyVi, info.WhyEn)}"));
             }
+
+            // ---------- CIS controls ----------
+            CheckNameResolutionPoisoning(findings);
+            CheckSmb(findings, listeners.Any(l => l.Port == 445 && l.IsExposed));
+            CheckRdp(findings);
 
             findings.Sort((x, y) => y.Severity.CompareTo(x.Severity));
             return new HostAuditReport(DateTime.Now, findings, listeners, fw, networks, wifi);
         }
 
+        // ================= CIS-style controls =================
+
+        /// <summary>LLMNR / NBT-NS answer "who is X?" broadcasts — Responder abuses them to capture NTLM hashes (CIS 18.5.4 / 18.6.4).</summary>
+        private static void CheckNameResolutionPoisoning(List<AuditFinding> findings)
+        {
+            bool llmnrOff = RegInt(@"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient", "EnableMulticast") == 0;
+            if (!llmnrOff)
+                findings.Add(new AuditFinding(Severity.Medium,
+                    P("LLMNR đang bật", "LLMNR is enabled"),
+                    P("Kẻ tấn công trong LAN (Responder) trả lời giả các truy vấn tên và thu NTLM hash. Tắt qua GPO: Turn off multicast name resolution.",
+                      "A LAN attacker (Responder) answers name queries and harvests NTLM hashes. Disable via GPO: Turn off multicast name resolution.")));
+
+            int nbtEnabled = 0;
+            try
+            {
+                using var root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces");
+                foreach (string sub in root?.GetSubKeyNames() ?? Array.Empty<string>())
+                {
+                    using var k = root!.OpenSubKey(sub);
+                    if (k?.GetValue("NetbiosOptions") is int v && v != 2) nbtEnabled++;
+                }
+            }
+            catch { }
+            if (nbtEnabled > 0)
+                findings.Add(new AuditFinding(Severity.Low,
+                    P($"NetBIOS over TCP/IP bật trên {nbtEnabled} card mạng", $"NetBIOS over TCP/IP enabled on {nbtEnabled} interface(s)"),
+                    P("NBT-NS là kênh đầu độc tên thứ hai của Responder. Tắt trong IPv4 → Advanced → WINS → Disable NetBIOS.",
+                      "NBT-NS is Responder's second poisoning channel. Disable in IPv4 → Advanced → WINS → Disable NetBIOS.")));
+        }
+
+        /// <summary>SMBv1 = EternalBlue/WannaCry class; unsigned SMB = NTLM relay target.</summary>
+        private static void CheckSmb(List<AuditFinding> findings, bool smbListening)
+        {
+            bool serverDriver = RegKeyExists(@"SYSTEM\CurrentControlSet\Services\srv");
+            int? smb1Param = RegInt(@"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "SMB1");
+            if (serverDriver && smb1Param != 0)
+                findings.Add(new AuditFinding(Severity.Critical,
+                    P("SMBv1 server đang bật", "SMBv1 server is enabled"),
+                    P("Giao thức của EternalBlue/WannaCry. Gỡ tính năng \"SMB 1.0/CIFS File Sharing Support\".",
+                      "The protocol behind EternalBlue/WannaCry. Remove the \"SMB 1.0/CIFS File Sharing Support\" feature.")));
+
+            if (RegKeyExists(@"SYSTEM\CurrentControlSet\Services\mrxsmb10") &&
+                RegInt(@"SYSTEM\CurrentControlSet\Services\mrxsmb10", "Start") != 4)
+                findings.Add(new AuditFinding(Severity.High,
+                    P("SMBv1 client đang bật", "SMBv1 client is enabled"),
+                    P("Máy có thể bị ép hạ cấp xuống SMBv1 khi kết nối tới server độc hại.", "The machine can be downgraded to SMBv1 by a rogue server.")));
+
+            if (smbListening && RegInt(@"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters", "RequireSecuritySignature") != 1)
+                findings.Add(new AuditFinding(Severity.Medium,
+                    P("SMB signing không bắt buộc", "SMB signing is not required"),
+                    P("Cho phép tấn công NTLM relay vào máy này. Bật \"Microsoft network server: Digitally sign communications (always)\".",
+                      "Enables NTLM relay against this host. Enable \"Microsoft network server: Digitally sign communications (always)\".")));
+        }
+
+        private static void CheckRdp(List<AuditFinding> findings)
+        {
+            if (RegInt(@"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections") != 0) return;
+            bool nla = RegInt(@"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp", "UserAuthentication") == 1;
+            findings.Add(nla
+                ? new AuditFinding(Severity.Low, P("Remote Desktop đang bật (có NLA)", "Remote Desktop enabled (NLA on)"),
+                    P("Giới hạn tài khoản được phép và chỉ mở trong mạng tin cậy.", "Restrict allowed accounts and expose only to trusted networks."))
+                : new AuditFinding(Severity.High, P("Remote Desktop bật nhưng KHÔNG có NLA", "Remote Desktop enabled WITHOUT NLA"),
+                    P("Màn hình đăng nhập lộ trước khi xác thực — bề mặt cho BlueKeep và dò mật khẩu. Bật Network Level Authentication.",
+                      "Login screen exposed pre-authentication — BlueKeep-class and brute-force surface. Enable Network Level Authentication.")));
+        }
+
+        // ================= Sources =================
+
         private static bool? FirewallEnabled(string profileKey)
         {
-            // Group Policy (nếu có) được ưu tiên hơn cấu hình local
-            string[] paths =
+            foreach (var path in new[]
             {
-                $@"SOFTWARE\Policies\Microsoft\WindowsFirewall\{profileKey}",
+                $@"SOFTWARE\Policies\Microsoft\WindowsFirewall\{profileKey}", // Group Policy wins
                 $@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\{profileKey}",
-            };
-            foreach (var p in paths)
+            })
             {
-                try
-                {
-                    using var k = Registry.LocalMachine.OpenSubKey(p);
-                    if (k?.GetValue("EnableFirewall") is int v) return v != 0;
-                }
-                catch { }
+                int? v = RegInt(path, "EnableFirewall");
+                if (v is not null) return v != 0;
             }
             return null;
         }
 
-        /// <summary>COM INetworkListManager — cùng nguồn với "Network & Internet" trong Settings.</summary>
+        private static int? RegInt(string path, string name)
+        {
+            try
+            {
+                using var k = Registry.LocalMachine.OpenSubKey(path);
+                return k?.GetValue(name) is int v ? v : null;
+            }
+            catch { return null; }
+        }
+
+        private static bool RegKeyExists(string path)
+        {
+            try { using var k = Registry.LocalMachine.OpenSubKey(path); return k is not null; }
+            catch { return false; }
+        }
+
+        /// <summary>COM INetworkListManager — same source as Settings → Network.</summary>
         private static List<(string, string)> ConnectedNetworks()
         {
             var list = new List<(string, string)>();
@@ -160,7 +240,7 @@ namespace networkApp.Security
             return list;
         }
 
-        /// <summary>Đọc `netsh wlan show interfaces`. Nhận dạng theo GIÁ TRỊ (WPA2, CCMP...) để chạy được trên Windows đa ngôn ngữ.</summary>
+        /// <summary>Parses `netsh wlan show interfaces` by value (WPA2, CCMP…) so localized Windows works too.</summary>
         private static WifiInfo? WifiStatus()
         {
             try
@@ -175,7 +255,7 @@ namespace networkApp.Security
                 p.WaitForExit(3000);
                 if (output.Contains("location permission", StringComparison.OrdinalIgnoreCase) ||
                     output.Contains("ms-settings:privacy-location", StringComparison.OrdinalIgnoreCase))
-                    return new WifiInfo("", LocationBlocked, "", "", ""); // Windows 11 24H2+: cần bật Location
+                    return new WifiInfo("", LocationBlocked, "", "", "");
 
                 var values = output.Split('\n')
                     .Select(l => l.Split(new[] { ':' }, 2))
@@ -185,14 +265,11 @@ namespace networkApp.Security
                 if (values.Count == 0) return null;
 
                 string ssid = values.FirstOrDefault(v => v.Key == "SSID").Value ?? "";
-                string auth = values.Select(v => v.Value).FirstOrDefault(v =>
-                    Regex.IsMatch(v, @"^(WPA3|WPA2|WPA|Open|Shared|WEP|OWE)", RegexOptions.IgnoreCase)) ?? "";
-                string cipher = values.Select(v => v.Value).FirstOrDefault(v =>
-                    Regex.IsMatch(v, @"^(CCMP|GCMP|TKIP|WEP|None)", RegexOptions.IgnoreCase)) ?? "";
+                string auth = values.Select(v => v.Value).FirstOrDefault(v => Regex.IsMatch(v, @"^(WPA3|WPA2|WPA|Open|Shared|WEP|OWE)", RegexOptions.IgnoreCase)) ?? "";
+                string cipher = values.Select(v => v.Value).FirstOrDefault(v => Regex.IsMatch(v, @"^(CCMP|GCMP|TKIP|WEP|None)", RegexOptions.IgnoreCase)) ?? "";
                 string signal = values.Select(v => v.Value).FirstOrDefault(v => Regex.IsMatch(v, @"^\d{1,3}%$")) ?? "";
                 string band = values.Select(v => v.Value).FirstOrDefault(v => Regex.IsMatch(v, @"^\d(\.\d)? GHz$")) ?? "";
-                if (auth.Length == 0 && ssid.Length == 0) return null; // không có Wi-Fi / chưa cấp quyền vị trí
-                return new WifiInfo(ssid, auth, cipher, signal, band);
+                return auth.Length == 0 && ssid.Length == 0 ? null : new WifiInfo(ssid, auth, cipher, signal, band);
             }
             catch { return null; }
         }

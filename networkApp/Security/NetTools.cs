@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 
 namespace networkApp.Security
 {
-    /// <summary>Ping / traceroute / DNS — dùng ICMP của OS qua System.Net.NetworkInformation.Ping (không cần admin).</summary>
+    /// <summary>Ping, traceroute and DNS via the OS ICMP API (no raw sockets, no elevation).</summary>
     public static class NetTools
     {
         public static async Task PingAsync(string host, int count, Action<string> output, CancellationToken ct)
@@ -43,10 +43,7 @@ namespace networkApp.Security
                    (rtts.Count > 0 ? $", min/avg/max = {rtts.Min()}/{rtts.Average():0.0}/{rtts.Max()} ms, jitter {Jitter(rtts):0.0} ms" : ""));
         }
 
-        /// <summary>
-        /// Traceroute: gửi ICMP Echo với TTL = 1, 2, 3... Mỗi router trên đường đi giảm TTL, về 0 thì
-        /// trả "TTL expired" kèm IP của nó → lộ ra từng chặng. (Cùng nguyên lý với tracert.exe.)
-        /// </summary>
+        /// <summary>Traceroute: ICMP Echo with TTL 1, 2, 3…; each hop reveals itself with "TTL expired" (tracert technique).</summary>
         public static async Task TracerouteAsync(string host, Action<string> output, CancellationToken ct)
         {
             IPAddress ip = await ResolveAsync(host, output).ConfigureAwait(false);
@@ -107,7 +104,7 @@ namespace networkApp.Security
             return addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addrs.First();
         }
 
-        /// <summary>Jitter kiểu RFC 3550: trung bình độ lệch giữa các RTT liên tiếp.</summary>
+        /// <summary>RFC 3550-style jitter: mean absolute difference of consecutive RTTs.</summary>
         public static double Jitter(IReadOnlyList<long> rtts)
             => rtts.Count < 2 ? 0 : Enumerable.Range(1, rtts.Count - 1).Average(i => Math.Abs(rtts[i] - rtts[i - 1]));
     }
@@ -115,12 +112,7 @@ namespace networkApp.Security
     public sealed record LinkTestResult(double RttMinMs, double RttAvgMs, double RttMaxMs, double JitterMs,
                                         int EchoLost, double ThroughputMBps, long Bytes, double Seconds);
 
-    /// <summary>
-    /// Đo đường truyền tới một peer QUA KÊNH MÃ HÓA THẬT (giống iperf + ping nhưng end-to-end):
-    ///  • 20 gói LinkEcho (ưu tiên cao) → RTT min/avg/max, jitter, mất gói.
-    ///  • 64 MB LinkProbe dữ liệu ngẫu nhiên (bulk) → bên nhận đếm byte & thời gian → thông lượng
-    ///    thực tế SAU khi đã gồm chi phí AES-256-GCM, framing và TCP.
-    /// </summary>
+    /// <summary>End-to-end link test over the real encrypted session (iperf + ping): 20 echoes → RTT/jitter/loss; 64 MB bulk → throughput including AES-GCM, framing and TCP.</summary>
     public sealed class LinkTestService : IDisposable
     {
         private readonly MessagingService _msg;
@@ -198,7 +190,7 @@ namespace networkApp.Security
             switch (type)
             {
                 case PacketType.LinkEcho when payload.Length == 16:
-                    _ = SafeSend(fp, PacketType.LinkEchoReply, payload.ToArray()); // không await trong reader loop
+                    _ = SafeSend(fp, PacketType.LinkEchoReply, payload.ToArray()); // never await a send in the reader loop
                     break;
                 case PacketType.LinkEchoReply when payload.Length == 16:
                     if (_echo.TryGetValue(BinaryPrimitives.ReadInt64LittleEndian(payload.Span), out var tcs)) tcs.TrySetResult(0);
@@ -206,6 +198,7 @@ namespace networkApp.Security
                 case PacketType.LinkProbe when payload.Length >= 16:
                 {
                     var id = new Guid(payload.Span[..16]);
+                    if (!_rx.ContainsKey(id) && _rx.Count >= 4) break; // bounded concurrent tests per process
                     _rx.AddOrUpdate(id, _ => (payload.Length - 16, Stopwatch.GetTimestamp()),
                                     (_, v) => (v.Bytes + payload.Length - 16, v.StartTick));
                     break;

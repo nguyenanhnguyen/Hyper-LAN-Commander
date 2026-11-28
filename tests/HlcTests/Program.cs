@@ -43,7 +43,7 @@ async Task Run(string name, Func<Task> body, int timeoutSec = 90)
 
 void Assert(bool cond, string msg) { if (!cond) throw new Exception("Assert: " + msg); }
 
-Node MakeNode(string name) => new(Path.Combine(root, name), name);
+Node MakeNode(string name, bool allowPq = true) => new(Path.Combine(root, name), name, allowPq);
 
 string MakeFile(string name, long size)
 {
@@ -113,7 +113,7 @@ await Run("Handshake + bidirectional encrypted chat + RTT", async () =>
     await a.Msg.SendTextAsync(b.Fp, "xin chào 👋");
     var (from, text) = await b.NextText();
     Assert(from == a.Fp && text == "xin chào 👋", "wrong text/sender");
-    await b.Msg.SendTextAsync(a.Fp, "pong"); // B chưa có endpoint — phải dùng lại phiên đang có
+    await b.Msg.SendTextAsync(a.Fp, "pong"); // B knows no endpoint: must reuse the existing session
     Assert((await a.NextText()).Text == "pong", "reply");
     Assert(a.Msg.SessionCount == 1 && b.Msg.SessionCount == 1, "session count");
     var sa = a.Msg.GetSession(b.Fp)!; var sb = b.Msg.GetSession(a.Fp)!;
@@ -157,7 +157,7 @@ await Run("Garbage / silent clients are dropped, service stays healthy", async (
         await junk.GetStream().WriteAsync(new byte[] { 0x01, 0xFF, 0xFF, 0xFF, 0x7F, 1, 2, 3 });
         var buf = new byte[4096];
         var s = junk.GetStream();
-        try { int n; do { n = await s.ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(5)); } while (n > 0); } // Hello rồi EOF
+        try { int n; do { n = await s.ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(5)); } while (n > 0); } // Hello, then EOF
         catch (IOException) { /* RST: server đóng khi còn dữ liệu chưa đọc — cũng là bị đá */ }
     }
     using var silent = new TcpClient();
@@ -218,7 +218,7 @@ await Run("Connection killed mid-transfer → sender reconnects and RESUMES auto
     string src = MakeFile("resume.bin", 200L << 20);
     Guid id = a.Files.StartSend(b.Fp, src);
     await b.WaitProgress(id, 0.3);
-    a.Msg.DebugKillConnections(); // giả lập rớt mạng (RST)
+    a.Msg.DebugKillConnections(); // simulate a link drop (RST)
     b.Msg.DebugKillConnections();
     var r = await b.WaitFinal(id, 120);
     var s = await a.WaitFinal(id, 30);
@@ -242,7 +242,7 @@ await Run("Receiver-side drop only (sender unaware) → resync, completes quickl
     b.Msg.DebugKillConnections();
     await Task.Delay(200);
     await b.WaitProgress(id, 0.6);
-    b.Msg.DebugKillConnections(); // rớt lần 2
+    b.Msg.DebugKillConnections(); // second drop
     var r = await b.WaitFinal(id, 60);
     Assert(r.State == TransferState.Completed, "state " + r.State);
     Assert(Sha(r.LocalPath!) == Sha(src), "content differs");
@@ -259,7 +259,7 @@ await Run("Partial file of a DIFFERENT version is not appended (content-keyed .p
     await b.WaitProgress(id1, 0.15);
     b.Files.Cancel(id1);
     await a.WaitFinal(id1);
-    // sửa nội dung, giữ nguyên tên + kích thước
+    // change content, keep name and size
     await Task.Delay(50);
     using (var fs = new FileStream(src, FileMode.Open)) { fs.Position = 10; fs.Write(new byte[] { 1, 2, 3, 4, 5 }); }
     File.SetLastWriteTimeUtc(src, DateTime.UtcNow.AddMinutes(1));
@@ -332,27 +332,192 @@ await Run("Graceful shutdown → peer sees PeerLeft immediately (Bye), not after
 });
 
 // ---------------------------------------------------------------------------
-await Run("Discovery: two instances on one machine find each other (announce/reply, multi-NIC)", async () =>
+await Run("Discovery: signed announce/reply over real UDP (multi-NIC), Bye, forged packet rejected", async () =>
 {
     var ifs = DiscoveryService.EnumerateInterfaces();
     Console.WriteLine("      interfaces: " + (ifs.Count == 0 ? "(none)" : string.Join(" | ", ifs)));
-    using var d1 = new DiscoveryService(Guid.NewGuid(), "AAAA-0000-0000-0001", "disc-1", 40001);
-    using var d2 = new DiscoveryService(Guid.NewGuid(), "AAAA-0000-0000-0002", "disc-2", 40002);
+    using var k1 = new CryptoService(Path.Combine(root, "dk1"));
+    using var k2 = new CryptoService(Path.Combine(root, "dk2"));
+    var opts = new DiscoveryOptions(Port: 47000 + Random.Shared.Next(0, 2000)); // private port: never disturbs a running app
+    using var d1 = new DiscoveryService(Guid.NewGuid(), k1, "disc-1", 40001, opts);
+    using var d2 = new DiscoveryService(Guid.NewGuid(), k2, "disc-2", 40002, opts);
     var seen1 = new TaskCompletionSource<DiscoveredPeer>(); var seen2 = new TaskCompletionSource<DiscoveredPeer>();
-    d1.PeerSeen += p => { if (p.Fingerprint.EndsWith("2")) seen1.TrySetResult(p); };
-    d2.PeerSeen += p => { if (p.Fingerprint.EndsWith("1")) seen2.TrySetResult(p); };
+    d1.PeerSeen += p => { if (p.Fingerprint == k2.Fingerprint) seen1.TrySetResult(p); };
+    d2.PeerSeen += p => { if (p.Fingerprint == k1.Fingerprint) seen2.TrySetResult(p); };
     var lost = new TaskCompletionSource<DiscoveredPeer>();
     d1.PeerLost += p => lost.TrySetResult(p);
+    var spoof = new TaskCompletionSource<string>();
+    d1.SpoofRejected += (_, why) => spoof.TrySetResult(why);
     var sw = Stopwatch.StartNew();
     d1.Start(); d2.Start();
     var p1 = await seen1.Task.WaitAsync(TimeSpan.FromSeconds(8));
     var p2 = await seen2.Task.WaitAsync(TimeSpan.FromSeconds(8));
-    Console.WriteLine($"      mutual discovery in {sw.ElapsedMilliseconds} ms: {p1.TcpEndPoint} / {p2.TcpEndPoint}, shared port={d1.ListeningOnSharedPort}");
+    Console.WriteLine($"      mutual discovery in {sw.ElapsedMilliseconds} ms: {p1.TcpEndPoint} / {p2.TcpEndPoint}");
     Assert(p1.TcpEndPoint.Port == 40002 && p2.TcpEndPoint.Port == 40001, "tcp port not carried");
+
+    // Unsigned packet claiming disc-2's identity, sent over real UDP
+    byte[] json = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { I = Guid.NewGuid(), F = k2.Fingerprint, N = "evil", P = 6666, T = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+    byte[] pkt = new byte[5 + json.Length]; "HLC3"u8.CopyTo(pkt); pkt[4] = 1; json.CopyTo(pkt, 5);
+    using (var u = new UdpClient()) await u.SendAsync(pkt, new IPEndPoint(IPAddress.Loopback, opts.Port));
+    Console.WriteLine("      forged packet: " + await spoof.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+
     sw.Restart();
-    d2.Dispose(); // Bye
+    d2.Dispose();
     await lost.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Console.WriteLine($"      Bye → PeerLost in {sw.ElapsedMilliseconds} ms");
+});
+
+// ---------------------------------------------------------------------------
+await Run("Post-quantum: hybrid suite negotiated; classical fallback; RequirePostQuantum refuses fallback", async () =>
+{
+    Console.WriteLine($"      ML-KEM available: {MessagingService.PostQuantumAvailable}");
+    using var a = MakeNode("PQa"); using var b = MakeNode("PQb");
+    a.Know(b);
+    await a.Msg.SendTextAsync(b.Fp, "pq");
+    await b.NextText();
+    string suite = a.Msg.GetSession(b.Fp)!.Suite;
+    Assert(b.Msg.GetSession(a.Fp)!.Suite == suite, "both sides must agree on the suite");
+    if (MessagingService.PostQuantumAvailable) Assert(suite == "SecP256r1MLKEM768", "expected hybrid, got " + suite);
+
+    using var c = MakeNode("PQc", allowPq: false);
+    c.Know(b);
+    await c.Msg.SendTextAsync(b.Fp, "classic");
+    await b.NextText();
+    Assert(c.Msg.GetSession(b.Fp)!.Suite == "SecP256r1", "fallback must be classical");
+
+    if (MessagingService.PostQuantumAvailable)
+    {
+        using var strict = MakeNode("PQs");
+        strict.Msg.RequirePostQuantum = true;
+        using var legacy = MakeNode("PQl", allowPq: false);
+        legacy.Know(strict);
+        try { await legacy.Msg.SendTextAsync(strict.Fp, "x"); } catch { }
+        await Task.Delay(500);
+        Assert(strict.Texts.Count == 0 && strict.Msg.SessionCount == 0, "strict node accepted a classical session");
+    }
+    Console.WriteLine($"      negotiated: {suite}; legacy peer: SecP256r1; strict policy refused legacy");
+});
+
+await Run("KeyUpdate: 96 MB transfer across many key ratchets stays intact", async () =>
+{
+    using var a = MakeNode("KUa"); using var b = MakeNode("KUb");
+    a.Msg.KeyUpdateBytes = 4L << 20;   // ratchet every 4 MB
+    b.Msg.KeyUpdateBytes = 4L << 20;
+    int updates = 0;
+    b.Msg.TraceEnabled = true;
+    b.Msg.FrameTraced += t => { if (t.Kind == "KEYUPD" && !t.Outgoing) Interlocked.Increment(ref updates); };
+    a.Know(b); b.AutoAccept = true;
+    string src = MakeFile("ku.bin", 96L << 20);
+    Guid id = a.Files.StartSend(b.Fp, src);
+    var r = await b.WaitFinal(id);
+    Assert(r.State == TransferState.Completed && Sha(r.LocalPath!) == Sha(src), "transfer corrupted across key updates");
+    Assert(updates >= 20, $"expected ≥20 key updates, saw {updates}");
+    Console.WriteLine($"      {updates} receiver-side ratchets, SHA-256 verified");
+});
+
+await Run("Padding: chat of different lengths and pings share one wire size", async () =>
+{
+    Assert(Protocol.PaddedLength(PacketType.Text, 1) == Protocol.PaddedLength(PacketType.Text, 50), "short/long differ");
+    Assert(Protocol.PaddedLength(PacketType.Ping, 8) == Protocol.PaddedLength(PacketType.Text, 40), "ping/text differ");
+    Assert(Protocol.PaddedLength(PacketType.FileChunk, 1000) == 1001, "bulk must not be padded");
+    var buf = new byte[64]; "hi"u8.CopyTo(buf); buf[2] = (byte)PacketType.Text;
+    Assert(Protocol.ParseInner(buf, out var t) == 2 && t == PacketType.Text, "inner parse");
+    await Task.CompletedTask;
+});
+
+await Run("TPM identity: created non-exportable, reloads with same fingerprint, deleted cleanly", async () =>
+{
+    if (!CryptoService.TpmAvailable) { Console.WriteLine("      no TPM — skipped"); return; }
+    string dir = Path.Combine(root, "tpm");
+    string fp;
+    var sw = Stopwatch.StartNew();
+    using (var c1 = new CryptoService(dir, preferHardware: true))
+    {
+        Assert(c1.Storage == KeyStorage.Tpm, "not stored in TPM");
+        fp = c1.Fingerprint;
+        byte[] data = "x"u8.ToArray();
+        Assert(CryptoService.Verify(c1.PublicKey, data, c1.Sign(data)), "TPM signature invalid");
+        try { c1.ExportPrivateForLab(); throw new Exception("private key exported from TPM!"); }
+        catch (System.Security.Cryptography.CryptographicException) { }
+    }
+    using (var c2 = new CryptoService(dir, preferHardware: true))
+        Assert(c2.Fingerprint == fp && c2.Storage == KeyStorage.Tpm, "reload changed identity");
+    CryptoService.DeleteIdentity(dir);
+    Console.WriteLine($"      {fp} · create+sign+reload+delete in {sw.ElapsedMilliseconds} ms · private export refused");
+});
+
+await Run("Hardening: bidi/format characters stripped from file and peer names; received files carry Mark-of-the-Web", async () =>
+{
+    string spoof = "invoice‮fdp.exe";                       // renders as "invoiceexe.pdf"
+    Assert(FileTransferService.SanitizeFileName(spoof) == "invoicefdp.exe", "RLO survived: " + FileTransferService.SanitizeFileName(spoof));
+    Assert(TextGuard.SafeLabel("Bob​‮-PC\u0007", 64) == "Bob-PC", "label not sanitized");
+    Assert(TextGuard.SafeLabel("Nguyễn Văn An", 64) == "Nguyễn Văn An", "legit Unicode damaged");
+
+    // Never create an RLO-named file on disk: antivirus rightly flags it (Trojan:Win32/Artoelo = RTLO trick).
+    using var a = MakeNode("MWa"); using var b = MakeNode("MWb");
+    a.Know(b); b.AutoAccept = true;
+    string src = MakeFile("report.bin", 1 << 20);
+    Guid id = a.Files.StartSend(b.Fp, src);
+    var r = await b.WaitFinal(id);
+    Assert(r.State == TransferState.Completed, "state " + r.State);
+    string zone = File.ReadAllText(r.LocalPath! + ":Zone.Identifier");
+    Assert(zone.Contains("ZoneId=3"), "Mark-of-the-Web missing");
+    Console.WriteLine($"      saved as {Path.GetFileName(r.LocalPath)} · Zone.Identifier ZoneId=3");
+});
+
+await Run("Hardening: oversized chat record closes the session; 8-byte-only ping echo", async () =>
+{
+    using var a = MakeNode("TXa"); using var b = MakeNode("TXb");
+    a.Know(b);
+    var lost = new TaskCompletionSource<CloseReason>();
+    b.Msg.SessionLost += (_, r) => lost.TrySetResult(r);
+    await a.Msg.SendTextAsync(b.Fp, "hello");
+    await b.NextText();
+    await a.Msg.SendAsync(b.Fp, PacketType.Text, new byte[200_000]); // bypasses the sender-side cap
+    var reason = await lost.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(reason == CloseReason.ProtocolError, "reason " + reason);
+    Assert(b.Texts.Count == 0, "oversized text delivered");
+});
+
+await Run("Hardening: per-IP handshake rate limit protects the identity key", async () =>
+{
+    using var a = MakeNode("RLa");
+    int admitted = 0, refused = 0;
+    for (int i = 0; i < 45; i++)
+    {
+        using var c = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.0.3"), 0));
+        await c.ConnectAsync(IPAddress.Loopback, a.Port);
+        var buf = new byte[5];
+        try
+        {
+            int n = await c.GetStream().ReadAsync(buf).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            if (n > 0) admitted++; else refused++;   // admitted peers immediately receive our Hello
+        }
+        catch { refused++; }                          // RST at the door
+    }
+    Console.WriteLine($"      45 rapid connections from one IP → {admitted} admitted, {refused} refused");
+    Assert(admitted <= 30 && refused >= 15, "rate limit not enforced");
+});
+
+await Run("Hardening: discovery Sybil cap (4 identities per address)", async () =>
+{
+    using var victimKey = new CryptoService(Path.Combine(root, "sybil"));
+    using var victim = new DiscoveryService(Guid.NewGuid(), victimKey, "victim", 1111, new DiscoveryOptions(48000 + Random.Shared.Next(0, 900), LoopbackOnly: true));
+    var from = new IPEndPoint(IPAddress.Parse("127.0.0.9"), 5353);
+    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    for (int i = 0; i < 20; i++)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        byte[] spki = key.ExportSubjectPublicKeyInfo();
+        string fp = CryptoService.ComputeFingerprint(spki);
+        var id = Guid.NewGuid();
+        byte[] sig = key.SignData(DiscoveryService.SignedBytes(1, id, fp, "fake", 9100, now), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        byte[] json = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { I = id, F = fp, N = "fake", P = 9100, T = now, K = spki, S = sig });
+        byte[] pkt = new byte[5 + json.Length]; "HLC3"u8.CopyTo(pkt); pkt[4] = 1; json.CopyTo(pkt, 5);
+        victim.Handle(pkt, from);
+    }
+    Assert(victim.Peers.Count == 4, $"listed {victim.Peers.Count} identities from one address");
+    await Task.CompletedTask;
 });
 
 Console.WriteLine(failures == 0 ? "\nALL TESTS PASSED" : $"\n{failures} TEST(S) FAILED");
@@ -376,10 +541,10 @@ sealed class Node : IDisposable
     private readonly ConcurrentDictionary<string, int> _rtt = new();
     private bool _disposed;
 
-    public Node(string dir, string name)
+    public Node(string dir, string name, bool allowPq = true)
     {
         Crypto = new CryptoService(Path.Combine(dir, "data"));
-        Msg = new MessagingService(Crypto, name, preferredPort: 0, bindAddress: IPAddress.Loopback);
+        Msg = new MessagingService(Crypto, name, preferredPort: 0, bindAddress: IPAddress.Loopback) { AllowPostQuantum = allowPq };
         Files = new FileTransferService(Msg, Path.Combine(dir, "dl"));
         Msg.TextReceived += (f, t) => Texts.Add((f, t));
         Msg.RttUpdated += (f, ms) => _rtt[f] = ms;
@@ -430,7 +595,7 @@ sealed class Node : IDisposable
         {
             var l = Seen(id).LastOrDefault();
             if (l is not null && l.Size > 0 && l.Done >= l.Size * fraction && l.State == TransferState.Transferring) return;
-            if (l is { State: TransferState.Completed or TransferState.Verifying }) return; // đã xong trước khi kịp thấy mốc
+            if (l is { State: TransferState.Completed or TransferState.Verifying }) return; // finished before the milestone was observed
             await Task.Delay(20);
         }
         throw new TimeoutException("progress; last=" + string.Join(" > ", Seen(id).TakeLast(6).Select(x => $"{x.State}@{x.Done * 100 / Math.Max(1, x.Size)}%")));
@@ -444,7 +609,7 @@ sealed class Node : IDisposable
     }
 }
 
-/// <summary>MITM "chủ động": chuyển tiếp TCP nhưng lật 1 bit sau N byte theo chiều client→server.</summary>
+/// <summary>Active MITM: forwards TCP but flips one bit after N bytes client → server.</summary>
 sealed class TamperProxy : IDisposable
 {
     private readonly TcpListener _l = new(IPAddress.Loopback, 0);

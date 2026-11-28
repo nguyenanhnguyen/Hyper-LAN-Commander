@@ -17,28 +17,28 @@ using networkApp.Security;
 namespace networkApp
 {
     /// <summary>
-    /// Cửa sổ chính = lớp điều phối mỏng: nối sự kiện của các service (chạy trên thread nền)
-    /// vào ViewModel (chạy trên UI thread qua Dispatcher.BeginInvoke — KHÔNG BAO GIỜ chặn
-    /// luồng mạng chờ UI như bản cũ dùng Dispatcher.Invoke + MessageBox).
+    /// Thin orchestration layer: services raise events on background threads; the UI marshals with
+    /// BeginInvoke. Principle: never block a network thread on the UI.
     /// </summary>
     public partial class MainWindow : Window
     {
         private readonly AppProfile _profile;
         private readonly CryptoService _crypto;
         private readonly TrustStore _trust;
+        private readonly SecurityPolicy _policy;
         private readonly MessagingService _messaging;
         private readonly FileTransferService _files;
         private readonly DiscoveryService _discovery;
+        private readonly SecurityLog _secLog = new();
+        private readonly ThreatMonitor _monitor;
+        private readonly CanaryService _canary;
+        private readonly LinkTestService _linkTest;
 
         private readonly ObservableCollection<PeerViewModel> _peers = new();
         private readonly Dictionary<string, PeerViewModel> _peerByFp = new();
         private readonly Dictionary<string, ObservableCollection<ChatItem>> _history = new();
         private readonly Dictionary<Guid, TransferViewModel> _transfers = new();
         private PeerViewModel? _active;
-
-        private readonly SecurityLog _secLog = new();
-        private readonly ThreatMonitor _monitor;
-        private readonly LinkTestService _linkTest;
 
         private readonly DispatcherTimer _statsTimer;
         private long _lastSent, _lastRecv;
@@ -50,34 +50,39 @@ namespace networkApp
             InitializeComponent();
 
             _profile = AppProfile.Acquire();
-            _crypto = new CryptoService(_profile.DataDir);
+            _crypto = new CryptoService(_profile.DataDir, preferHardware: true);
             _trust = new TrustStore(_profile.DataDir);
+            _policy = SecurityPolicy.Load(_profile.DataDir);
 
             _messaging = new MessagingService(_crypto, _profile.DisplayName, _profile.PreferredTcpPort);
             _files = new FileTransferService(_messaging, _profile.DownloadDir);
+            _linkTest = new LinkTestService(_messaging);
+            ApplyPolicy();
             WireMessaging();
             WireFiles();
             _messaging.Start();
 
-            // Discovery cần cổng TCP THẬT (có thể khác 8889 nếu cổng đã bị chiếm)
-            _discovery = new DiscoveryService(_messaging.InstanceId, _crypto.Fingerprint,
-                                              _profile.DisplayName, _messaging.ListenPort);
+            _discovery = new DiscoveryService(_messaging.InstanceId, _crypto, _profile.DisplayName, _messaging.ListenPort);
             WireDiscovery();
             _discovery.Start();
 
-            // ---------- Security Center ----------
-            _linkTest = new LinkTestService(_messaging);
             _monitor = new ThreatMonitor(_secLog);
             _monitor.Start();
+            _canary = new CanaryService(_secLog);
+            if (_policy.CanaryPorts) _canary.Start();
+
             securityView.Initialize(new SecurityContext
             {
                 Messaging = _messaging,
                 Discovery = _discovery,
+                Crypto = _crypto,
                 Log = _secLog,
                 Monitor = _monitor,
+                Canary = _canary,
                 LinkTest = _linkTest,
+                Policy = _policy,
+                ApplyPolicy = ApplyPolicy,
                 MachineName = _profile.DisplayName,
-                Fingerprint = _crypto.Fingerprint,
                 ReportFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "HyperLAN Reports"),
                 ConnectedPeers = () => _peers.Where(p => p.IsConnected)
                                              .Select(p => new PeerOption { Fingerprint = p.Fingerprint, Name = p.Name }).ToList(),
@@ -97,34 +102,42 @@ namespace networkApp
             LoadKnownPeers();
             UpdateIdentityCard();
             UpdatePeerCount();
-
             if (!_profile.IsDefault) Title += $"  —  profile #{_profile.Name}";
 
-            _statsTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background,
-                (_, _) => UpdateNetStats(), Dispatcher);
+            _statsTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => UpdateNetStats(), Dispatcher);
             _statsTimer.Start();
             UpdateNetStats();
         }
 
         private void Ui(Action a) => Dispatcher.BeginInvoke(a);
 
+        /// <summary>Pushes the persisted policy into the running services.</summary>
+        private void ApplyPolicy()
+        {
+            _messaging.RequirePostQuantum = _policy.RequirePostQuantum;
+            _messaging.IdentityFilter = _policy.Lockdown ? fp => _trust.Get(fp)?.Verified == true : null;
+            if (_canary is null) return; // first call happens before the canary exists
+            if (_policy.CanaryPorts && _canary.ActivePorts.Count == 0) _canary.Start();
+            else if (!_policy.CanaryPorts) _canary.Stop();
+        }
+
         // =====================================================================
-        //  NỐI SỰ KIỆN
+        //  Service events
         // =====================================================================
 
         private void WireDiscovery()
         {
             _discovery.PeerSeen += p =>
             {
-                _messaging.AddEndpoint(p.Fingerprint, p.TcpEndPoint); // thread-safe, làm ngay
+                _messaging.AddEndpoint(p.Fingerprint, p.TcpEndPoint);
                 Ui(() =>
                 {
-                    bool wasKnown = _peerByFp.TryGetValue(p.Fingerprint, out var existing) && existing.IsOnline;
+                    bool wasOnline = _peerByFp.TryGetValue(p.Fingerprint, out var existing) && existing.IsOnline;
                     var vm = GetPeer(p.Fingerprint, p.Name);
                     if (!vm.IsConnected) vm.Name = p.Name;
                     vm.Endpoint = p.TcpEndPoint.ToString();
                     vm.IsDiscovered = true;
-                    if (!wasKnown) SetStatus(Fmt.F("L_Seen", p.Name));
+                    if (!wasOnline) SetStatus(Fmt.F("L_Seen", p.Name));
                     UpdatePeerCount();
                     if (vm == _active) RefreshHeader();
                 });
@@ -144,6 +157,12 @@ namespace networkApp
                 UpdateIdentityCard();
                 SetStatus(Localization.T("L_NetChanged"));
             });
+
+            _discovery.SpoofRejected += (from, why) => _secLog.Add(Severity.High, SecurityCategory.Network,
+                Localization.Pick($"Gói discovery giả mạo từ {from.Address}", $"Forged discovery packet from {from.Address}"),
+                Localization.Pick($"{why}. Có thể ai đó đang cố hút kết nối về máy mình (rogue peer).",
+                                  $"{why}. Someone may be trying to attract connections to their host (rogue peer)."),
+                dedupeKey: $"disc-spoof:{from.Address}:{why}");
         }
 
         private void WireMessaging()
@@ -158,9 +177,9 @@ namespace networkApp
                 {
                     AddChat(fp, new ChatItem { Kind = ChatKind.Warning, Text = Localization.T("L_TamperedChat") });
                     _secLog.Add(Severity.High, SecurityCategory.Protocol,
-                        Localization.Pick($"Phiên với {vm.Name} bị cắt: gói tin bị sửa trên đường truyền", $"Session with {vm.Name} terminated: packet modified in transit"),
-                        Localization.Pick("Một record không qua được kiểm tra AES-GCM (tag sai / nonce lệch) — dấu hiệu MITM chủ động. Fail-closed.",
-                                          "A record failed AES-GCM verification (bad tag / nonce mismatch) — sign of an active MITM. Fail-closed."));
+                        Localization.Pick($"Phiên với {vm.Name} bị cắt: gói bị sửa trên đường truyền", $"Session with {vm.Name} terminated: record modified in transit"),
+                        Localization.Pick("Record không qua kiểm tra AES-GCM (tag sai / nonce lệch) — dấu hiệu MITM chủ động.",
+                                          "A record failed AES-GCM verification (bad tag / nonce gap) — sign of an active MITM."));
                 }
                 if (reason != CloseReason.Shutdown) SetStatus(Fmt.F("L_SessionLost", vm.Name));
                 UpdatePeerCount();
@@ -184,26 +203,27 @@ namespace networkApp
 
             _messaging.ConnectionRejected += (endpoint, reason, detail) => Ui(() =>
             {
-                if (reason == CloseReason.SelfConnection) return; // đã báo ở nút Kết nối
+                if (reason == CloseReason.SelfConnection) return;
                 string why = reason switch
                 {
                     CloseReason.Tampered => "AES-GCM tag mismatch",
-                    CloseReason.AuthFailed => "handshake authentication failed (ECDSA/transcript)",
+                    CloseReason.AuthFailed => "handshake authentication failed",
                     CloseReason.ProtocolError => "protocol violation",
                     CloseReason.IdentityMismatch => "identity mismatch",
                     CloseReason.Timeout => "handshake timeout",
+                    CloseReason.Policy => "security policy",
                     _ => reason.ToString(),
                 };
                 if (reason != CloseReason.Timeout) SetStatus(Fmt.F("L_Rejected", endpoint, why));
 
-                // IDS: ghi vào nhật ký an ninh (Timeout = có thể là port scan / slowloris)
                 var (sev, title) = reason switch
                 {
                     CloseReason.IdentityMismatch => (Severity.High, Localization.Pick("Địa chỉ của peer trả lời bằng danh tính KHÁC — nghi mạo danh", "Peer address answered with a DIFFERENT identity — possible impersonation")),
-                    CloseReason.AuthFailed => (Severity.High, Localization.Pick("Bắt tay thất bại xác thực — nghi MITM", "Handshake failed authentication — possible MITM")),
-                    CloseReason.Tampered => (Severity.High, Localization.Pick("Gói bị sửa đổi trong lúc bắt tay", "Packet modified during handshake")),
-                    CloseReason.ProtocolError => (Severity.Medium, Localization.Pick("Kết nối vi phạm giao thức (rác / fuzzing / client lạ)", "Protocol violation (garbage / fuzzing / foreign client)")),
-                    _ => (Severity.Low, Localization.Pick("Kết nối không bắt tay (port scan / slowloris?)", "Connection never completed the handshake (port scan / slowloris?)")),
+                    CloseReason.AuthFailed => (Severity.High, Localization.Pick("Bắt tay thất bại xác thực — nghi MITM", "Handshake authentication failed — possible MITM")),
+                    CloseReason.Tampered => (Severity.High, Localization.Pick("Gói bị sửa trong lúc bắt tay", "Record modified during handshake")),
+                    CloseReason.Policy => (Severity.Medium, Localization.Pick("Kết nối bị chặn bởi chính sách bảo mật", "Connection blocked by security policy")),
+                    CloseReason.ProtocolError => (Severity.Medium, Localization.Pick("Vi phạm giao thức (rác / fuzzing / client lạ)", "Protocol violation (garbage / fuzzing / foreign client)")),
+                    _ => (Severity.Low, Localization.Pick("Kết nối không hoàn tất bắt tay (port scan / slowloris?)", "Connection never completed the handshake (port scan / slowloris?)")),
                 };
                 _secLog.Add(sev, SecurityCategory.Protocol, title, $"{endpoint} · {why} · {detail}",
                             dedupeKey: reason == CloseReason.Timeout ? $"hs-timeout:{endpoint.Split(':')[0]}" : null);
@@ -217,31 +237,25 @@ namespace networkApp
             vm.IsConnected = true;
             vm.PublicKey = info.PublicKey;
             vm.SessionId = info.SessionId;
+            vm.Suite = info.Suite;
             if (!vm.IsDiscovered || string.IsNullOrEmpty(vm.Endpoint))
                 vm.Endpoint = info.ListenEndPoint.ToString();
 
-            // TOFU: ghi nhận danh tính đã XÁC THỰC; cảnh báo nếu tên quen nay mang khóa lạ
-            var obs = _trust.Observe(info.Fingerprint, info.Name, info.PublicKey,
-                                     info.RemoteEndPoint.Address.ToString(), info.ListenPort);
+            // TOFU: record the authenticated identity; warn when a known name presents a new key.
+            var obs = _trust.Observe(info.Fingerprint, info.Name, info.PublicKey, info.RemoteEndPoint.Address.ToString(), info.ListenPort);
             vm.IsVerified = obs.Peer.Verified;
             vm.IsNew = obs.IsNew;
             vm.LastSeen = DateTime.Now;
 
             if (obs.Conflict is { } old)
             {
-                AddChat(info.Fingerprint, new ChatItem
-                {
-                    Kind = ChatKind.Warning,
-                    Text = Fmt.F("L_KeyChangedChat", info.Name, old.Fingerprint, info.Fingerprint),
-                });
-                if (_peerByFp.TryGetValue(old.Fingerprint, out var oldVm) && !oldVm.IsOnline)
-                    RemovePeer(oldVm);
+                AddChat(info.Fingerprint, new ChatItem { Kind = ChatKind.Warning, Text = Fmt.F("L_KeyChangedChat", info.Name, old.Fingerprint, info.Fingerprint) });
+                if (_peerByFp.TryGetValue(old.Fingerprint, out var oldVm) && !oldVm.IsOnline) RemovePeer(oldVm);
                 _secLog.Add(old.Verified ? Severity.Critical : Severity.High, SecurityCategory.Identity,
                     Localization.Pick($"Danh tính của \"{info.Name}\" đã thay đổi", $"Identity of \"{info.Name}\" changed"),
                     $"{old.Fingerprint} → {info.Fingerprint} · {info.RemoteEndPoint}");
                 MessageBox.Show(this,
-                    Fmt.F("L_KeyChangedBody", info.Name, old.Fingerprint, info.Fingerprint,
-                          old.Verified ? Localization.T("L_WasVerified") : ""),
+                    Fmt.F("L_KeyChangedBody", info.Name, old.Fingerprint, info.Fingerprint, old.Verified ? Localization.T("L_WasVerified") : ""),
                     Localization.T("L_KeyChangedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             else if (obs.IsNew)
@@ -264,7 +278,6 @@ namespace networkApp
                     vm = new TransferViewModel(snap, peer.Name);
                     _transfers[snap.Id] = vm;
                     AddChat(snap.PeerFingerprint, new ChatItem { Kind = ChatKind.Transfer, Transfer = vm });
-
                     if (snap.State == TransferState.AwaitingDecision)
                     {
                         SetStatus(Fmt.F("L_IncomingFile", peer.Name, snap.FileName));
@@ -272,24 +285,20 @@ namespace networkApp
                         FlashIfInactive();
                     }
                 }
-                else
-                {
-                    vm.Apply(snap);
-                }
+                else vm.Apply(snap);
 
                 if (snap.State == TransferState.Completed)
                     SetStatus(Fmt.F(snap.Direction == TransferDirection.Send ? "L_SentStatus" : "L_RecvStatus", snap.FileName));
                 if (snap.State == TransferState.Failed && snap.Error == TransferError.Integrity)
                     _secLog.Add(Severity.High, SecurityCategory.Protocol,
                         Localization.Pick($"File \"{snap.FileName}\" sai SHA-256 — đã loại bỏ", $"File \"{snap.FileName}\" failed SHA-256 — discarded"),
-                        Localization.Pick("Dữ liệu nhận được không khớp hash của người gửi (đĩa lỗi hoặc phần .part không khớp).",
-                                          "Received data does not match the sender's hash (disk error or mismatching partial file)."),
+                        Localization.Pick("Dữ liệu nhận không khớp hash của người gửi.", "Received data does not match the sender's hash."),
                         dedupeKey: "sha:" + snap.Id);
             });
         }
 
         // =====================================================================
-        //  PEER & LỊCH SỬ
+        //  Peers & history
         // =====================================================================
 
         private PeerViewModel GetPeer(string fp, string name)
@@ -310,7 +319,7 @@ namespace networkApp
             txtNoPeers.Visibility = _peers.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        /// <summary>Hiện các peer đã từng gặp (offline) — gửi tin là tự thử kết nối địa chỉ cũ.</summary>
+        /// <summary>Known peers (last 30 days) appear offline; sending dials their last address.</summary>
         private void LoadKnownPeers()
         {
             foreach (var k in _trust.Recent(TimeSpan.FromDays(30)))
@@ -330,11 +339,7 @@ namespace networkApp
 
         private ObservableCollection<ChatItem> History(string fp)
         {
-            if (!_history.TryGetValue(fp, out var h))
-            {
-                h = new ObservableCollection<ChatItem>();
-                _history[fp] = h;
-            }
+            if (!_history.TryGetValue(fp, out var h)) _history[fp] = h = new ObservableCollection<ChatItem>();
             return h;
         }
 
@@ -342,7 +347,7 @@ namespace networkApp
         {
             var h = History(fp);
             h.Add(item);
-            if (h.Count > 2000) h.RemoveAt(0); // giữ RAM ổn định khi chat rất dài
+            if (h.Count > 2000) h.RemoveAt(0); // bounded memory
             if (_active?.Fingerprint == fp) ScrollToEnd();
         }
 
@@ -356,7 +361,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  CHỌN PEER / HEADER
+        //  Selection & header
         // =====================================================================
 
         private void lstPeers_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -374,6 +379,7 @@ namespace networkApp
             pnlHeader.Visibility = Visibility.Visible;
             pnlInput.IsEnabled = true;
             pnlSafety.Visibility = Visibility.Collapsed;
+            ShowSecurity(false);
             RefreshHeader();
             ScrollToEnd();
             txtInput.Focus();
@@ -386,7 +392,7 @@ namespace networkApp
             txtAvatar.Text = p.Initials;
             txtPeerFp.Text = $"ID {p.Fingerprint}" + (string.IsNullOrEmpty(p.Endpoint) ? "" : $"  ·  {p.Endpoint}");
             txtChatSub.Text = p.IsConnected
-                ? Fmt.F("L_SecureSub", p.SessionId ?? "-")
+                ? Fmt.F("L_SecureSub", p.SessionId ?? "-", p.Suite == Handshake.SuiteHybrid ? "ECDHE + ML-KEM-768 (post-quantum)" : "ECDHE-P256")
                 : Localization.T(p.IsDiscovered ? "L_OnlineSub" : "L_OfflineSub");
             txtChatSub.Foreground = (System.Windows.Media.Brush)FindResource(p.IsConnected ? "SuccessText" : "Muted");
             badgeVerified.Visibility = p.IsVerified ? Visibility.Visible : Visibility.Collapsed;
@@ -435,7 +441,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  GỬI TIN / FILE
+        //  Sending
         // =====================================================================
 
         private void btnSend_Click(object sender, RoutedEventArgs e) => _ = SendCurrentAsync();
@@ -449,7 +455,6 @@ namespace networkApp
             }
             else if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
             {
-                // Copy file trong Explorer → Ctrl+V vào ô chat = gửi file
                 try
                 {
                     if (Clipboard.ContainsFileDropList())
@@ -458,7 +463,7 @@ namespace networkApp
                         SendFiles(Clipboard.GetFileDropList().Cast<string>().ToList());
                     }
                 }
-                catch { /* clipboard bận */ }
+                catch { }
             }
         }
 
@@ -488,8 +493,7 @@ namespace networkApp
         {
             if (_active is null) { SetStatus(Localization.T("L_SelectFirst")); return; }
             var dialog = new Microsoft.Win32.OpenFileDialog { Title = Localization.T("L_ChooseFile"), Multiselect = true };
-            if (dialog.ShowDialog(this) != true) return;
-            SendFiles(dialog.FileNames);
+            if (dialog.ShowDialog(this) == true) SendFiles(dialog.FileNames);
         }
 
         private void SendFiles(IEnumerable<string> paths)
@@ -503,14 +507,9 @@ namespace networkApp
                     continue;
                 }
                 try { _files.StartSend(peer.Fingerprint, path); }
-                catch (Exception ex)
-                {
-                    AddChat(peer.Fingerprint, new ChatItem { Kind = ChatKind.System, Text = Fmt.F("L_SendFail", ex.Message) });
-                }
+                catch (Exception ex) { AddChat(peer.Fingerprint, new ChatItem { Kind = ChatKind.System, Text = Fmt.F("L_SendFail", ex.Message) }); }
             }
         }
-
-        // ---------- Kéo-thả ----------
 
         private bool CanDrop(DragEventArgs e) => _active is not null && e.Data.GetDataPresent(DataFormats.FileDrop);
 
@@ -532,29 +531,14 @@ namespace networkApp
         private void Window_Drop(object sender, DragEventArgs e)
         {
             pnlDrop.Visibility = Visibility.Collapsed;
-            if (!CanDrop(e)) return;
-            if (e.Data.GetData(DataFormats.FileDrop) is string[] files) SendFiles(files);
+            if (CanDrop(e) && e.Data.GetData(DataFormats.FileDrop) is string[] files) SendFiles(files);
         }
 
-        // ---------- Nút trên thẻ transfer ----------
+        private static TransferViewModel? TransferOf(object sender) => (sender as FrameworkElement)?.DataContext as TransferViewModel;
 
-        private static TransferViewModel? TransferOf(object sender)
-            => (sender as FrameworkElement)?.DataContext as TransferViewModel;
-
-        private void TransferAccept_Click(object sender, RoutedEventArgs e)
-        {
-            if (TransferOf(sender) is { } t) _ = _files.AcceptAsync(t.Id);
-        }
-
-        private void TransferDecline_Click(object sender, RoutedEventArgs e)
-        {
-            if (TransferOf(sender) is { } t) _ = _files.RejectAsync(t.Id);
-        }
-
-        private void TransferCancel_Click(object sender, RoutedEventArgs e)
-        {
-            if (TransferOf(sender) is { } t) _files.Cancel(t.Id);
-        }
+        private void TransferAccept_Click(object sender, RoutedEventArgs e) { if (TransferOf(sender) is { } t) _ = _files.AcceptAsync(t.Id); }
+        private void TransferDecline_Click(object sender, RoutedEventArgs e) { if (TransferOf(sender) is { } t) _ = _files.RejectAsync(t.Id); }
+        private void TransferCancel_Click(object sender, RoutedEventArgs e) { if (TransferOf(sender) is { } t) _files.Cancel(t.Id); }
 
         private void TransferOpen_Click(object sender, RoutedEventArgs e)
         {
@@ -563,7 +547,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  SIDEBAR
+        //  Sidebar
         // =====================================================================
 
         private async void btnScan_Click(object sender, RoutedEventArgs e)
@@ -573,7 +557,7 @@ namespace networkApp
             try
             {
                 await _discovery.ScanAsync();
-                await Task.Delay(400); // chờ Reply về
+                await Task.Delay(400);
                 int online = _peers.Count(p => p.IsOnline);
                 SetStatus(online > 0 ? Fmt.F("L_ScanDone", online) : Localization.T("L_ScanNone"));
             }
@@ -586,26 +570,23 @@ namespace networkApp
             if (e.Key == Key.Enter) btnConnect_Click(sender, e);
         }
 
+        /// <summary>Accepts "ip", "ip:port", "[v6]:port", "hostname" or a bare port (loopback).</summary>
         private async void btnConnect_Click(object sender, RoutedEventArgs e)
         {
             string input = txtManual.Text.Trim();
             if (string.IsNullOrEmpty(input)) return;
 
-            // Chấp nhận "192.168.1.5", "192.168.1.5:8890", "[fe80::1]:8889", "pc-name", hoặc chỉ "8890" (→ 127.0.0.1)
             string host; int port = MessagingService.DefaultPort;
-            if (int.TryParse(input, out int onlyPort) && onlyPort is > 0 and < 65536)
-            {
-                host = "127.0.0.1"; port = onlyPort;
-            }
+            if (int.TryParse(input, out int onlyPort) && onlyPort is > 0 and < 65536) { host = "127.0.0.1"; port = onlyPort; }
             else if (IPEndPoint.TryParse(input, out var ep) && (input.Contains("]:") || input.Count(c => c == ':') == 1))
             {
-                host = ep.Address.ToString(); port = ep.Port == 0 ? MessagingService.DefaultPort : ep.Port;
+                host = ep.Address.ToString();
+                port = ep.Port == 0 ? MessagingService.DefaultPort : ep.Port;
             }
             else
             {
                 int idx = input.LastIndexOf(':');
-                if (idx > 0 && input.IndexOf(':') == idx && int.TryParse(input[(idx + 1)..], out int p2))
-                { host = input[..idx]; port = p2; }
+                if (idx > 0 && input.IndexOf(':') == idx && int.TryParse(input[(idx + 1)..], out int p2)) { host = input[..idx]; port = p2; }
                 else host = input.Trim('[', ']');
             }
 
@@ -615,7 +596,7 @@ namespace networkApp
             {
                 var info = await Task.Run(() => _messaging.ConnectAsync(host, port));
                 txtManual.Clear();
-                OnSessionEstablished(info); // có thể đến trước event — idempotent
+                OnSessionEstablished(info); // idempotent with the event
                 SelectPeer(GetPeer(info.Fingerprint, info.Name));
             }
             catch (PeerUnavailableException ex) when (ex.Reason == CloseReason.SelfConnection)
@@ -633,16 +614,12 @@ namespace networkApp
                 Clipboard.SetText(_crypto.Fingerprint);
                 SetStatus(Localization.T("L_Copied"));
             }
-            catch { /* clipboard đang bị app khác giữ */ }
+            catch { }
         }
 
-        private void btnOpenDownloads_Click(object sender, RoutedEventArgs e)
-            => StartProcess("explorer.exe", $"\"{_profile.DownloadDir}\"");
-
-        // ---------- Điều hướng Chat / Security ----------
+        private void btnOpenDownloads_Click(object sender, RoutedEventArgs e) => StartProcess("explorer.exe", $"\"{_profile.DownloadDir}\"");
 
         private void navChat_Click(object sender, RoutedEventArgs e) => ShowSecurity(false);
-
         private void navSecurity_Click(object sender, RoutedEventArgs e) => ShowSecurity(true);
 
         private void ShowSecurity(bool security)
@@ -668,7 +645,7 @@ namespace networkApp
         }
 
         // =====================================================================
-        //  HIỂN THỊ TRẠNG THÁI
+        //  Status
         // =====================================================================
 
         private void UpdateIdentityCard()
@@ -676,12 +653,12 @@ namespace networkApp
             txtMyName.Text = _profile.DisplayName;
             var ifaces = _discovery.Interfaces;
             txtIP.Text = _discovery.Primary?.Address.ToString() ?? "127.0.0.1";
-            txtIP.ToolTip = Localization.T("L_InterfacesTip") + "\n" +
-                            (ifaces.Count == 0 ? "—" : string.Join("\n", ifaces.Select(i => "• " + i)));
+            txtIP.ToolTip = Localization.T("L_InterfacesTip") + "\n" + (ifaces.Count == 0 ? "—" : string.Join("\n", ifaces.Select(i => "• " + i)));
             txtFingerprint.Text = _crypto.Fingerprint;
-            txtPorts.Text = $"TCP :{_messaging.ListenPort}   UDP :{DiscoveryService.Port}" +
-                            (_discovery.ListeningOnSharedPort ? "" : " (✗)") +
-                            $"   ·   {ifaces.Count} NIC";
+            string storage = _crypto.Storage == KeyStorage.Tpm ? "🔐 TPM 2.0" : "🔑 DPAPI";
+            string pq = MessagingService.PostQuantumAvailable ? "ML-KEM-768 ✓" : "ECDHE only";
+            txtPorts.Text = $"TCP :{_messaging.ListenPort}  UDP :{DiscoveryService.DefaultPort}" +
+                            (_discovery.ListeningOnSharedPort ? "" : " (✗)") + $"  ·  {ifaces.Count} NIC\n{storage}  ·  {pq}";
         }
 
         private void UpdatePeerCount()
@@ -696,25 +673,21 @@ namespace networkApp
             double dt = Math.Max(0.001, (DateTime.UtcNow - _lastStatsAt).TotalSeconds);
             double up = (sent - _lastSent) / dt, down = (recv - _lastRecv) / dt;
             _lastSent = sent; _lastRecv = recv; _lastStatsAt = DateTime.UtcNow;
-
-            txtNetStats.Text = $"{_messaging.SessionCount} session(s)   " +
-                               $"↑ {Fmt.Bytes(up)}/s  ↓ {Fmt.Bytes(down)}/s   " +
-                               $"Σ ↑ {Fmt.Bytes(sent)}  ↓ {Fmt.Bytes(recv)}";
+            txtNetStats.Text = $"{_messaging.SessionCount} session(s)   ↑ {Fmt.Bytes(up)}/s  ↓ {Fmt.Bytes(down)}/s   Σ ↑ {Fmt.Bytes(sent)}  ↓ {Fmt.Bytes(recv)}";
         }
 
         private void SetStatus(string text) => txtStatus.Text = text;
 
-        /// <summary>Nháy nút trên taskbar khi có tin/file mới mà cửa sổ không được focus (không cướp focus).</summary>
+        /// <summary>Flash the taskbar button without stealing focus.</summary>
         private void FlashIfInactive()
         {
             if (IsActive) return;
             try
             {
-                var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
                 var info = new NativeMethods.FLASHWINFO
                 {
                     cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.FLASHWINFO>(),
-                    hwnd = hwnd,
+                    hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle,
                     dwFlags = NativeMethods.FLASHW_TRAY | NativeMethods.FLASHW_TIMERNOFG,
                 };
                 NativeMethods.FlashWindowEx(ref info);
@@ -751,11 +724,12 @@ namespace networkApp
         {
             _statsTimer.Stop();
             securityView.Shutdown();
+            _canary.Dispose();
             _monitor.Dispose();
             _linkTest.Dispose();
             _files.Dispose();
-            _discovery.Dispose();   // Bye UDP → mọi người thấy mình offline ngay
-            _messaging.Dispose();   // Bye TCP trên từng phiên
+            _discovery.Dispose();   // UDP Bye
+            _messaging.Dispose();   // TCP Bye per session
             _crypto.Dispose();
             _profile.Dispose();
             base.OnClosed(e);

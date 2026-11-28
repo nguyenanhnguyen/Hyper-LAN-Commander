@@ -5,19 +5,20 @@ using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace networkApp
 {
-    /// <summary>Một peer được phát hiện trong LAN (thông tin TỰ KHAI — chưa xác thực).</summary>
+    /// <summary>A peer seen on the LAN (signature-verified, but still only a routing hint).</summary>
     public sealed record DiscoveredPeer(Guid Instance, string Fingerprint, string Name, IPEndPoint TcpEndPoint)
     {
         public DateTime LastSeenUtc { get; set; } = DateTime.UtcNow;
     }
 
-    /// <summary>Một card mạng IPv4 đang hoạt động.</summary>
+    /// <summary>An active IPv4 interface.</summary>
     public sealed record LocalInterface(string Name, NetworkInterfaceType Type, IPAddress Address,
                                         IPAddress Mask, IPAddress? Broadcast, bool HasGateway, int Index)
     {
@@ -25,110 +26,112 @@ namespace networkApp
         public override string ToString() => $"{Address}/{PrefixLength}  ({Name})";
     }
 
+    public sealed record DiscoveryOptions(int Port = DiscoveryService.DefaultPort, bool LoopbackOnly = false);
+
     /// <summary>
-    /// Zero-configuration discovery + presence (lấy cảm hứng từ mDNS/DNS-SD và SSDP):
+    /// Zero-configuration discovery and presence (mDNS/SSDP-inspired): Announce · Query · Reply · Bye.
     ///
-    ///   Announce  — định kỳ ~5s, mọi máy đều biết ai đang online mà KHÔNG cần bấm quét
-    ///   Query     — "ai ở đây?" (nút Quét mạng) → các máy trả Reply UNICAST về đúng người hỏi
-    ///   Reply     — cũng được gửi khi lần đầu nghe Announce của máy mới → hai bên thấy nhau tức thì
-    ///   Bye       — khi thoát app → biến mất khỏi danh sách ngay, không phải chờ hết hạn (~18s)
-    ///
-    /// GỬI ĐI ĐÂU: Windows chỉ đẩy 255.255.255.255 ra MỘT card mạng (card có metric tốt nhất),
-    /// nên máy có Hyper-V / VPN / VirtualBox / Wi-Fi + Ethernet thường "không thấy nhau".
-    /// Ở đây mỗi gói được phát tới:
-    ///   • directed broadcast của TỪNG card (vd 192.168.1.255, 169.254.255.255 khi cắm cáp trực tiếp)
-    ///   • multicast 239.255.72.67 trên TỪNG card (một số AP chặn broadcast nhưng cho multicast)
-    ///   • 255.255.255.255 (dự phòng) và 127.0.0.1 (nhiều instance trên cùng máy, kể cả khi không có mạng)
-    ///
-    /// Gói tin: "HLC2" + 1 byte loại + JSON {I: instance, F: fingerprint, N: tên, P: cổng TCP}.
-    /// Thông tin này CHƯA được tin: danh tính chỉ được công nhận sau khi bắt tay TCP ký số thành công.
+    /// Principles:
+    ///  • Reach every NIC: per-interface directed broadcast + multicast + limited broadcast + loopback
+    ///    (Windows sends 255.255.255.255 out of a single interface only).
+    ///  • Authenticated: every packet is ECDSA-signed by the identity key; the key must hash to the
+    ///    claimed fingerprint. Unsigned, mismatched or forged packets are dropped and reported.
+    ///  • Replay-resistant: signed timestamp, ±5 min window, strictly non-decreasing per instance.
+    ///  • Still only a hint: identity is proven again by the TCP handshake.
     /// </summary>
     public sealed class DiscoveryService : IDisposable
     {
-        public const int Port = 8888;
+        public const int DefaultPort = 8888;
         private static readonly IPAddress MulticastGroup = IPAddress.Parse("239.255.72.67");
-        private static readonly byte[] Magic = "HLC2"u8.ToArray();
+        private static readonly byte[] Magic = "HLC3"u8.ToArray();
         private const byte TAnnounce = 1, TQuery = 2, TReply = 3, TBye = 4;
-
         private static readonly TimeSpan AnnounceInterval = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan PeerTtl = TimeSpan.FromSeconds(18);
+        private static readonly TimeSpan ClockWindow = TimeSpan.FromMinutes(5);
         private const int SIO_UDP_CONNRESET = -1744830452;
 
-        private sealed record Msg(Guid I, string F, string N, int P, int V);
+        internal sealed record Msg(Guid I, string F, string N, int P, long T, byte[]? K, byte[]? S);
 
         private readonly Guid _instance;
-        private readonly string _fingerprint;
+        private readonly CryptoService _crypto;
         private readonly string _name;
         private readonly int _tcpPort;
+        private readonly DiscoveryOptions _opt;
         private readonly CancellationTokenSource _cts = new();
-        private readonly ConcurrentDictionary<string, DiscoveredPeer> _peers = new();   // theo fingerprint
+        private readonly ConcurrentDictionary<string, DiscoveredPeer> _peers = new();
         private readonly ConcurrentDictionary<Guid, long> _lastReplyTick = new();
+        private readonly ConcurrentDictionary<Guid, long> _lastTimestamp = new();
         private readonly object _sendLock = new();
+        private readonly object _tsLock = new();
+        private long _lastSentTs;
 
-        private Socket? _shared;   // bind :8888 (ReuseAddress) — nhận broadcast/multicast
-        private Socket? _unicast;  // bind cổng tạm — gửi đi + nhận Reply unicast (mỗi instance một cổng riêng)
+        private Socket? _shared;   // :port, ReuseAddress — receives broadcast/multicast
+        private Socket? _unicast;  // ephemeral — sends, receives unicast replies
         private volatile IReadOnlyList<LocalInterface> _interfaces = Array.Empty<LocalInterface>();
         private int _netChangePending;
+        private long _rejected;
 
-        public event Action<DiscoveredPeer>? PeerSeen;   // mới thấy hoặc đổi địa chỉ/tên
-        public event Action<DiscoveredPeer>? PeerLost;   // Bye hoặc hết hạn
+        public event Action<DiscoveredPeer>? PeerSeen;
+        public event Action<DiscoveredPeer>? PeerLost;
         public event Action? NetworkChanged;
+        /// <summary>(source, reason) — forged, unsigned or replayed discovery packet.</summary>
+        public event Action<IPEndPoint, string>? SpoofRejected;
 
         public IReadOnlyList<LocalInterface> Interfaces => _interfaces;
         public bool ListeningOnSharedPort => _shared is not null;
-
-        /// <summary>IP "chính": card có default gateway, ưu tiên Ethernet/Wi-Fi thật.</summary>
         public LocalInterface? Primary => _interfaces.FirstOrDefault();
+        public long RejectedPackets => Interlocked.Read(ref _rejected);
+        public IReadOnlyCollection<DiscoveredPeer> Peers => _peers.Values.ToList();
 
-        public DiscoveryService(Guid instance, string fingerprint, string name, int tcpPort)
+        public DiscoveryService(Guid instance, CryptoService crypto, string name, int tcpPort, DiscoveryOptions? options = null)
         {
             _instance = instance;
-            _fingerprint = fingerprint;
+            _crypto = crypto;
             _name = name;
             _tcpPort = tcpPort;
+            _opt = options ?? new DiscoveryOptions();
         }
 
         public void Start()
         {
-            _interfaces = EnumerateInterfaces();
+            _interfaces = _opt.LoopbackOnly ? Array.Empty<LocalInterface>() : EnumerateInterfaces();
 
-            // Socket chung :8888 — ReuseAddress để nhiều instance trên một máy cùng nghe được
             try
             {
                 var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                 s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 s.EnableBroadcast = true;
                 DisableConnReset(s);
-                s.Bind(new IPEndPoint(IPAddress.Any, Port));
+                s.Bind(new IPEndPoint(_opt.LoopbackOnly ? IPAddress.Loopback : IPAddress.Any, _opt.Port));
                 _shared = s;
                 JoinMulticast();
             }
             catch (SocketException ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[Discovery] cannot bind {Port}: {ex.Message}");
-                _shared = null; // vẫn chạy được: gửi đi + nhận Reply qua socket unicast
+                System.Diagnostics.Debug.WriteLine($"[discovery] cannot bind {_opt.Port}: {ex.Message}");
+                _shared = null; // degraded: can still query and receive replies
             }
 
             var u = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             u.EnableBroadcast = true;
             u.MulticastLoopback = true;
-            u.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 1); // không ra khỏi LAN
+            u.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 1); // never leave the LAN
             DisableConnReset(u);
-            u.Bind(new IPEndPoint(IPAddress.Any, 0));
+            u.Bind(new IPEndPoint(_opt.LoopbackOnly ? IPAddress.Loopback : IPAddress.Any, 0));
             _unicast = u;
 
             if (_shared is not null) _ = Task.Run(() => ReceiveLoopAsync(_shared));
             _ = Task.Run(() => ReceiveLoopAsync(_unicast));
             _ = Task.Run(PresenceLoopAsync);
 
-            NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
-            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            if (!_opt.LoopbackOnly)
+            {
+                NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            }
         }
 
-        /// <summary>
-        /// Windows: gửi UDP tới cổng đóng → ICMP "port unreachable" → lần ReceiveFrom KẾ TIẾP
-        /// ném ConnectionReset. Tắt hành vi đó để một máy vừa thoát không làm "nấc" vòng nhận.
-        /// </summary>
+        /// <summary>Ignore ICMP port-unreachable resets so one departed peer cannot stall the receive loop.</summary>
         private static void DisableConnReset(Socket s)
         {
             try { s.IOControl(SIO_UDP_CONNRESET, new byte[] { 0 }, null); } catch { }
@@ -144,25 +147,28 @@ namespace networkApp
                     _shared.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
                         new MulticastOption(MulticastGroup, iface.Address));
                 }
-                catch (SocketException) { /* đã là thành viên / card không hỗ trợ multicast */ }
+                catch (SocketException) { }
             }
         }
 
-        // ==================== GỬI ====================
+        // ==================== Send ====================
 
-        /// <summary>Quét chủ động: gửi Query 3 lần (UDP không đảm bảo tới nơi).</summary>
         public async Task ScanAsync()
         {
-            for (int i = 0; i < 3 && !_cts.IsCancellationRequested; i++)
+            for (int i = 0; i < 3 && !_cts.IsCancellationRequested; i++) // UDP is lossy: repeat
             {
                 Broadcast(TQuery);
                 await Task.Delay(300, _cts.Token).ConfigureAwait(false);
             }
         }
 
-        private byte[] BuildPacket(byte type)
+        /// <summary>Freshly signed packet. Never reuse: timestamps must be monotonic per instance.</summary>
+        internal byte[] BuildPacket(byte type)
         {
-            byte[] json = JsonSerializer.SerializeToUtf8Bytes(new Msg(_instance, _fingerprint, _name, _tcpPort, 2));
+            long ts;
+            lock (_tsLock) ts = _lastSentTs = Math.Max(_lastSentTs + 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            byte[] sig = _crypto.Sign(SignedBytes(type, _instance, _crypto.Fingerprint, _name, _tcpPort, ts));
+            byte[] json = JsonSerializer.SerializeToUtf8Bytes(new Msg(_instance, _crypto.Fingerprint, _name, _tcpPort, ts, _crypto.PublicKey, sig));
             byte[] pkt = new byte[Magic.Length + 1 + json.Length];
             Magic.CopyTo(pkt, 0);
             pkt[Magic.Length] = type;
@@ -170,11 +176,14 @@ namespace networkApp
             return pkt;
         }
 
+        internal static byte[] SignedBytes(byte type, Guid i, string f, string n, int p, long t)
+            => Encoding.UTF8.GetBytes($"HLC-DISC|{type}|{i}|{f}|{n}|{p}|{t}");
+
         private void Broadcast(byte type)
         {
             if (_unicast is null) return;
             byte[] pkt = BuildPacket(type);
-            var groupEp = new IPEndPoint(MulticastGroup, Port);
+            var groupEp = new IPEndPoint(MulticastGroup, _opt.Port);
 
             lock (_sendLock)
             {
@@ -182,32 +191,31 @@ namespace networkApp
                 foreach (var iface in _interfaces)
                 {
                     if (iface.Broadcast is not null && sentBroadcast.Add(iface.Broadcast))
-                        TrySend(pkt, new IPEndPoint(iface.Broadcast, Port));
+                        TrySend(pkt, new IPEndPoint(iface.Broadcast, _opt.Port));
                     try
                     {
-                        _unicast.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface,
-                            iface.Address.GetAddressBytes());
+                        _unicast.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, iface.Address.GetAddressBytes());
                         TrySend(pkt, groupEp);
                     }
                     catch (SocketException) { }
                 }
-                TrySend(pkt, new IPEndPoint(IPAddress.Broadcast, Port));
-                TrySend(pkt, new IPEndPoint(IPAddress.Loopback, Port));
+                if (!_opt.LoopbackOnly) TrySend(pkt, new IPEndPoint(IPAddress.Broadcast, _opt.Port));
+                TrySend(pkt, new IPEndPoint(IPAddress.Loopback, _opt.Port));
             }
         }
 
         private void TrySend(byte[] pkt, IPEndPoint ep)
         {
             try { _unicast!.SendTo(pkt, ep); }
-            catch (SocketException) { /* card vừa rớt / mạng chặn broadcast — bỏ qua */ }
+            catch (SocketException) { }
             catch (ObjectDisposedException) { }
         }
 
-        // ==================== NHẬN ====================
+        // ==================== Receive ====================
 
         private async Task ReceiveLoopAsync(Socket socket)
         {
-            byte[] buf = new byte[2048];
+            byte[] buf = new byte[4096];
             EndPoint any = new IPEndPoint(IPAddress.Any, 0);
             while (!_cts.IsCancellationRequested)
             {
@@ -218,21 +226,30 @@ namespace networkApp
                 }
                 catch (OperationCanceledException) { break; }
                 catch (ObjectDisposedException) { break; }
-                catch (SocketException) { /* mạng chớp — vòng sau */ }
-                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[Discovery] {ex.Message}"); }
+                catch (SocketException) { }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[discovery] {ex.Message}"); }
             }
         }
 
-        private void Handle(ReadOnlySpan<byte> data, IPEndPoint from)
+        internal void Handle(ReadOnlySpan<byte> data, IPEndPoint from)
         {
-            if (data.Length < Magic.Length + 2 || !data.StartsWith(Magic)) return; // gói lạ → im lặng bỏ
+            if (data.Length < Magic.Length + 2 || !data.StartsWith(Magic)) return; // foreign traffic: ignore silently
             byte type = data[Magic.Length];
+            if (type is not (TAnnounce or TQuery or TReply or TBye)) return;
             Msg? m;
             try { m = JsonSerializer.Deserialize<Msg>(data[(Magic.Length + 1)..]); }
             catch (JsonException) { return; }
-            if (m is null || m.I == Guid.Empty || m.I == _instance) return; // gói của chính mình (loopback)
-            if (string.IsNullOrEmpty(m.F) || m.F.Length > 32 || m.F == _fingerprint) return;
-            if (m.P is <= 0 or > 65535) return;
+            if (m is null || m.I == Guid.Empty || m.I == _instance) return; // own echo
+            if (!_packetRate.TryAcquire(from.Address)) return;             // throttle before signature verification
+
+            string? why = Validate(type, m);
+            if (why == Benign) return;
+            if (why is not null)
+            {
+                Interlocked.Increment(ref _rejected);
+                try { SpoofRejected?.Invoke(from, why); } catch { }
+                return;
+            }
 
             if (type == TBye)
             {
@@ -240,12 +257,20 @@ namespace networkApp
                     Raise(PeerLost, p);
                 return;
             }
-            if (type is not (TAnnounce or TQuery or TReply)) return;
 
-            string name = new string((m.N ?? "").Where(c => !char.IsControl(c)).Take(64).ToArray());
+            string name = TextGuard.SafeLabel(m.N, 64);
             var ep = new IPEndPoint(from.Address, m.P);
-            bool isNew = false, changed = false;
 
+            // Sybil guard: identities are free to mint, so cap them per source address and overall.
+            if (!_peers.ContainsKey(m.F) &&
+                (_peers.Count >= MaxPeers || _peers.Values.Count(p => p.TcpEndPoint.Address.Equals(from.Address)) >= MaxIdentitiesPerIp))
+            {
+                Interlocked.Increment(ref _rejected);
+                try { SpoofRejected?.Invoke(from, "too many identities from one address (Sybil flood)"); } catch { }
+                return;
+            }
+
+            bool isNew = false, changed = false;
             var peer = _peers.AddOrUpdate(m.F,
                 _ => { isNew = true; return new DiscoveredPeer(m.I, m.F, name, ep); },
                 (_, old) =>
@@ -258,30 +283,71 @@ namespace networkApp
                     old.LastSeenUtc = DateTime.UtcNow;
                     return old;
                 });
-
             if (isNew || changed) Raise(PeerSeen, peer);
 
-            // Trả lời UNICAST: người hỏi (Query) hoặc người mới (Announce đầu tiên) biết đến mình ngay
-            if (type == TQuery || (type == TAnnounce && isNew))
+            if ((type == TQuery || (type == TAnnounce && isNew)) && _unicast is not null)
             {
                 long now = Environment.TickCount64;
-                long last = _lastReplyTick.GetOrAdd(m.I, 0);
-                if (now - last >= 500 && _unicast is not null)
+                if (now - _lastReplyTick.GetOrAdd(m.I, 0) >= 500 && _replyRate.TryAcquire(IPAddress.Any))
                 {
                     _lastReplyTick[m.I] = now;
-                    lock (_sendLock) TrySend(BuildPacket(TReply), from);
+                    byte[] reply = CachedReply(now);
+                    lock (_sendLock) TrySend(reply, from);
                 }
             }
         }
 
-        // ==================== PRESENCE ====================
+        /// <summary>
+        /// Replies are bounded globally (5/s) and a signed reply is reused for 1 s, so a query flood
+        /// cannot turn this host into a reflector or monopolize the TPM. Reuse is safe: receivers
+        /// treat copies up to 2 s older than the newest packet as benign duplicates.
+        /// </summary>
+        private byte[] CachedReply(long now)
+        {
+            var cached = _replyCache;
+            if (cached.Packet is not null && now - cached.Tick < 1000) return cached.Packet;
+            byte[] fresh = BuildPacket(TReply);
+            _replyCache = (fresh, now);
+            return fresh;
+        }
+
+        private (byte[]? Packet, long Tick) _replyCache;
+        private readonly RateLimiter _packetRate = new(40, TimeSpan.FromSeconds(1));
+        private readonly RateLimiter _replyRate = new(5, TimeSpan.FromSeconds(1));
+        private const int MaxPeers = 256;
+        private const int MaxIdentitiesPerIp = 4;
+
+        /// <summary>Returns null when the packet is authentic and fresh, otherwise the rejection reason.</summary>
+        private string? Validate(byte type, Msg m)
+        {
+            if (m.K is null || m.S is null) return "unsigned packet";
+            if (string.IsNullOrEmpty(m.F) || m.F.Length > 32 || m.P is <= 0 or > 65535) return "malformed packet";
+            if (m.F == _crypto.Fingerprint) return "packet claims this machine's identity";
+            if (!CryptoService.IsValidIdentityKey(m.K) || CryptoService.ComputeFingerprint(m.K) != m.F)
+                return $"key does not match claimed fingerprint {m.F}";
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (Math.Abs(now - m.T) > ClockWindow.TotalMilliseconds) return "stale timestamp (replay?)";
+            long last = _lastTimestamp.GetOrAdd(m.I, 0);
+            if (last > 0 && m.T < last - ReorderTolerance) return "replayed packet (older timestamp)";
+
+            if (!CryptoService.Verify(m.K, SignedBytes(type, m.I, m.F, m.N ?? "", m.P, m.T), m.S))
+                return $"invalid signature for {m.F}";
+            if (m.T < last) return Benign; // late copy via another interface — authentic, just out of order
+            _lastTimestamp[m.I] = m.T;      // equal timestamps = same packet via another path
+            return null;
+        }
+
+        private const long ReorderTolerance = 2000;
+        private const string Benign = "";
+
+        // ==================== Presence ====================
 
         private async Task PresenceLoopAsync()
         {
             try
             {
-                // Bùng nổ lúc khởi động (0s, 0.4s, 1.2s) để vào danh sách của mọi người thật nhanh
-                Broadcast(TAnnounce);
+                Broadcast(TAnnounce); // burst on start: appear in everyone's list quickly
                 await Task.Delay(400, _cts.Token).ConfigureAwait(false);
                 Broadcast(TQuery);
                 await Task.Delay(800, _cts.Token).ConfigureAwait(false);
@@ -292,29 +358,36 @@ namespace networkApp
                 while (!_cts.IsCancellationRequested)
                 {
                     await Task.Delay(1000, _cts.Token).ConfigureAwait(false);
-
                     if (DateTime.UtcNow >= nextAnnounce)
                     {
                         Broadcast(TAnnounce);
-                        // jitter ±0.75s: nhiều máy bật cùng lúc không bắn trùng nhịp
-                        nextAnnounce = DateTime.UtcNow + AnnounceInterval + TimeSpan.FromMilliseconds(rng.Next(-750, 750));
+                        nextAnnounce = DateTime.UtcNow + AnnounceInterval + TimeSpan.FromMilliseconds(rng.Next(-750, 750)); // jitter
                     }
-
                     foreach (var (fp, p) in _peers)
                         if (DateTime.UtcNow - p.LastSeenUtc > PeerTtl && _peers.TryRemove(fp, out var gone))
                             Raise(PeerLost, gone);
+                    PruneReplayState();
                 }
             }
             catch (OperationCanceledException) { }
         }
 
-        // ==================== ĐỔI MẠNG ====================
+        /// <summary>Replay windows only need to outlive the ±5 min clock window; drop older state.</summary>
+        private void PruneReplayState()
+        {
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), tick = Environment.TickCount64;
+            foreach (var (id, t) in _lastTimestamp)
+                if (nowMs - t > 2 * ClockWindow.TotalMilliseconds) _lastTimestamp.TryRemove(id, out _);
+            foreach (var (id, t) in _lastReplyTick)
+                if (tick - t > 60_000) _lastReplyTick.TryRemove(id, out _);
+        }
+
+        // ==================== Network changes ====================
 
         private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
             => OnNetworkAddressChanged(sender, EventArgs.Empty);
 
-        /// <summary>Cắm/rút cáp, đổi Wi-Fi, DHCP cấp IP mới → dò lại card mạng, join lại
-        /// multicast và announce ngay (gom nhiều sự kiện liên tiếp thành một lần xử lý).</summary>
+        /// <summary>Debounced: re-enumerate interfaces, re-join multicast, re-announce.</summary>
         private void OnNetworkAddressChanged(object? sender, EventArgs e)
         {
             if (Interlocked.Exchange(ref _netChangePending, 1) == 1) return;
@@ -370,7 +443,7 @@ namespace networkApp
             }
             catch (NetworkInformationException) { }
 
-            // Sắp xếp: có gateway trước, card vật lý (Ethernet/Wi-Fi) trước card ảo, APIPA cuối
+            // Gateway first, physical before virtual, APIPA last.
             return list.OrderByDescending(i => i.HasGateway)
                        .ThenBy(i => IsVirtual(i.Name) ? 1 : 0)
                        .ThenBy(i => i.Address.ToString().StartsWith("169.254.") ? 1 : 0)
@@ -387,7 +460,7 @@ namespace networkApp
         private static void Raise(Action<DiscoveredPeer>? ev, DiscoveredPeer p)
         {
             try { ev?.Invoke(p); }
-            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[Discovery event] {ex}"); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[discovery event] {ex}"); }
         }
 
         public void Dispose()

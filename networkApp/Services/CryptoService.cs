@@ -5,93 +5,132 @@ using System.Text;
 
 namespace networkApp
 {
+    public enum KeyStorage { Tpm, Dpapi }
+
     /// <summary>
-    /// Danh tính mật mã của máy.
-    ///
-    /// TRIẾT LÝ: danh tính ≠ địa chỉ.
-    /// - IP chỉ là "đường đi" — đổi thoải mái (DHCP, Wi-Fi → Ethernet), không mang ý nghĩa tin cậy.
-    /// - Danh tính thật = cặp khóa P-256 sinh MỘT LẦN khi chạy app lần đầu.
-    /// - Fingerprint = 8 byte đầu SHA-256(public key), dạng "A7F3-9B21-...".
-    ///   Giả fingerprint thì không có private key tương ứng để ký Auth trong bắt tay.
-    ///
-    /// Khóa danh tính chỉ dùng để KÝ (ECDSA). Khóa mã hóa phiên đến từ ECDH tạm thời
-    /// (xem Handshake) → lộ khóa danh tính cũng không giải mã được phiên cũ (PFS).
-    ///
-    /// LƯU TRỮ: %AppData%\HyperLAN\identity.key, được bọc bằng Windows DPAPI
-    /// (gắn với tài khoản Windows) → copy file sang máy/tài khoản khác là vô dụng.
-    /// File định dạng cũ (PKCS#8 trần, bản v1) được tự động nâng cấp, GIỮ NGUYÊN fingerprint.
+    /// Long-term device identity (ECDSA P-256). Identity is the key, never the address.
+    /// Principles: signing only (session secrecy comes from ephemeral KEMs); private key
+    /// non-exportable in TPM 2.0 when available, otherwise DPAPI-wrapped at rest;
+    /// fingerprint = first 64 bits of SHA-256(SPKI).
     /// </summary>
     public sealed class CryptoService : IDisposable
     {
-        private static readonly byte[] FileMagic = "HLCK2"u8.ToArray();
+        private const string TpmProviderName = "Microsoft Platform Crypto Provider";
+        private static readonly byte[] DpapiMagic = "HLCK2"u8.ToArray();
+        private static readonly byte[] TpmMagic = "HLCT1"u8.ToArray();
         private static readonly byte[] DpapiEntropy = "Hyper-LAN Commander identity v2"u8.ToArray();
 
         private readonly ECDsa _identity;
         private readonly object _signLock = new();
 
-        /// <summary>Public key (SubjectPublicKeyInfo) — an toàn để gửi công khai.</summary>
         public byte[] PublicKey { get; }
-        /// <summary>"Chứng minh thư" hiển thị cho người dùng.</summary>
         public string Fingerprint { get; }
-        /// <summary>true nếu danh tính vừa được tạo mới ở lần chạy này.</summary>
         public bool IsNewIdentity { get; }
+        public KeyStorage Storage { get; }
 
-        public CryptoService(string dataDir)
+        /// <param name="preferHardware">Create new identities inside the TPM (existing keys are kept to preserve the fingerprint).</param>
+        public CryptoService(string dataDir, bool preferHardware = false)
         {
             Directory.CreateDirectory(dataDir);
             string keyPath = Path.Combine(dataDir, "identity.key");
 
-            _identity = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-            if (!TryLoad(keyPath, _identity))
+            var loaded = TryLoad(keyPath);
+            if (loaded is null)
             {
                 IsNewIdentity = true;
-                Save(keyPath, _identity);
+                loaded = preferHardware && TpmAvailable ? CreateInTpm(keyPath) : null;
+                loaded ??= CreateSoftware(keyPath);
             }
-
+            (_identity, Storage) = loaded.Value;
             PublicKey = _identity.ExportSubjectPublicKeyInfo();
             Fingerprint = ComputeFingerprint(PublicKey);
         }
 
-        private static bool TryLoad(string path, ECDsa key)
+        private static readonly Lazy<bool> TpmProbe = new(() =>
         {
-            if (!File.Exists(path)) return false;
+            if (Environment.GetEnvironmentVariable("HLC_NO_TPM") == "1") return false;
+            try
+            {
+                CngKey.Exists("HyperLAN.probe", new CngProvider(TpmProviderName)); // throws if the KSP is absent
+                return true;
+            }
+            catch { return false; }
+        });
+
+        public static bool TpmAvailable => TpmProbe.Value;
+
+        // ---------------- storage ----------------
+
+        private static (ECDsa, KeyStorage)? TryLoad(string path)
+        {
+            if (!File.Exists(path)) return null;
             try
             {
                 byte[] raw = File.ReadAllBytes(path);
-                if (raw.AsSpan().StartsWith(FileMagic))
+                if (raw.AsSpan().StartsWith(TpmMagic))
                 {
-                    byte[] pkcs8 = ProtectedData.Unprotect(raw[FileMagic.Length..], DpapiEntropy,
-                        DataProtectionScope.CurrentUser);
-                    try { key.ImportPkcs8PrivateKey(pkcs8, out _); }
-                    finally { CryptographicOperations.ZeroMemory(pkcs8); }
-                    return true;
+                    string name = Encoding.UTF8.GetString(raw, TpmMagic.Length, raw.Length - TpmMagic.Length);
+                    var key = CngKey.Open(name, new CngProvider(TpmProviderName));
+                    return (new ECDsaCng(key), KeyStorage.Tpm);
                 }
 
-                // Định dạng v1: PKCS#8 trần của khóa ECDH P-256. Cùng đường cong → import
-                // sang ECDSA được, public key (và fingerprint) giữ nguyên → bạn bè không thấy cảnh báo.
-                ImportLegacy(raw, key);
-                Save(path, key); // nâng cấp lên dạng bọc DPAPI
-                return true;
+                var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                if (raw.AsSpan().StartsWith(DpapiMagic))
+                {
+                    byte[] pkcs8 = ProtectedData.Unprotect(raw[DpapiMagic.Length..], DpapiEntropy, DataProtectionScope.CurrentUser);
+                    try { ecdsa.ImportPkcs8PrivateKey(pkcs8, out _); }
+                    finally { CryptographicOperations.ZeroMemory(pkcs8); }
+                    return (ecdsa, KeyStorage.Dpapi);
+                }
+
+                ImportLegacy(raw, ecdsa);   // v1: raw PKCS#8 ECDH key — same curve, same fingerprint
+                SaveSoftware(path, ecdsa);
+                return (ecdsa, KeyStorage.Dpapi);
             }
             catch (Exception ex)
             {
-                // File hỏng / thuộc tài khoản khác → sinh danh tính mới. Fingerprint sẽ đổi và
-                // các máy quen sẽ thấy cảnh báo "danh tính đã thay đổi" — đúng như mong muốn.
+                // Unreadable identity (other account, cleared TPM): start fresh; peers see a key-change warning.
                 System.Diagnostics.Debug.WriteLine($"[Identity] cannot load: {ex.Message}");
                 try { File.Copy(path, path + ".bak", overwrite: true); } catch { }
-                return false;
+                return null;
             }
+        }
+
+        private static (ECDsa, KeyStorage)? CreateInTpm(string path)
+        {
+            try
+            {
+                string name = "HyperLAN.Identity." + Guid.NewGuid().ToString("N");
+                var key = CngKey.Create(CngAlgorithm.ECDsaP256, name, new CngKeyCreationParameters
+                {
+                    Provider = new CngProvider(TpmProviderName),
+                    KeyCreationOptions = CngKeyCreationOptions.None,
+                });
+                byte[] file = new byte[TpmMagic.Length + Encoding.UTF8.GetByteCount(name)];
+                TpmMagic.CopyTo(file, 0);
+                Encoding.UTF8.GetBytes(name, 0, name.Length, file, TpmMagic.Length);
+                AtomicFile.WriteAllBytes(path, file);
+                return (new ECDsaCng(key), KeyStorage.Tpm);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Identity] TPM unavailable: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static (ECDsa, KeyStorage) CreateSoftware(string path)
+        {
+            var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            SaveSoftware(path, key);
+            return (key, KeyStorage.Dpapi);
         }
 
         private static void ImportLegacy(byte[] pkcs8, ECDsa key)
         {
-            try
-            {
-                key.ImportPkcs8PrivateKey(pkcs8, out _);
-            }
+            try { key.ImportPkcs8PrivateKey(pkcs8, out _); }
             catch (CryptographicException)
             {
-                // Một số bản CNG gắn "key usage = ECDH" → đi đường vòng qua ECParameters
                 using var ecdh = ECDiffieHellman.Create();
                 ecdh.ImportPkcs8PrivateKey(pkcs8, out _);
                 ECParameters p = ecdh.ExportParameters(includePrivateParameters: true);
@@ -100,38 +139,55 @@ namespace networkApp
             }
         }
 
-        private static void Save(string path, ECDsa key)
+        private static void SaveSoftware(string path, ECDsa key)
         {
             byte[] pkcs8 = key.ExportPkcs8PrivateKey();
             try
             {
                 byte[] blob = ProtectedData.Protect(pkcs8, DpapiEntropy, DataProtectionScope.CurrentUser);
-                byte[] file = new byte[FileMagic.Length + blob.Length];
-                FileMagic.CopyTo(file, 0);
-                blob.CopyTo(file, FileMagic.Length);
+                byte[] file = new byte[DpapiMagic.Length + blob.Length];
+                DpapiMagic.CopyTo(file, 0);
+                blob.CopyTo(file, DpapiMagic.Length);
                 AtomicFile.WriteAllBytes(path, file);
             }
             finally { CryptographicOperations.ZeroMemory(pkcs8); }
         }
 
-        /// <summary>Ký (ECDSA P-256 / SHA-256, định dạng IEEE P1363 64 byte).</summary>
+        /// <summary>Removes the identity, including its TPM key (used to retire test profiles).</summary>
+        public static void DeleteIdentity(string dataDir)
+        {
+            string path = Path.Combine(dataDir, "identity.key");
+            if (!File.Exists(path)) return;
+            byte[] raw = File.ReadAllBytes(path);
+            if (raw.AsSpan().StartsWith(TpmMagic))
+            {
+                string name = Encoding.UTF8.GetString(raw, TpmMagic.Length, raw.Length - TpmMagic.Length);
+                try { CngKey.Open(name, new CngProvider(TpmProviderName)).Delete(); } catch { }
+            }
+            File.Delete(path);
+        }
+
+        // ---------------- operations ----------------
+
+        /// <summary>ECDSA P-256 / SHA-256, IEEE P1363 (64 bytes).</summary>
         public byte[] Sign(byte[] data)
         {
             lock (_signLock)
-                return _identity.SignData(data, HashAlgorithmName.SHA256,
-                    DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+                return _identity.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
         }
 
         public static bool Verify(byte[] publicKeySpki, byte[] data, ReadOnlySpan<byte> signature)
         {
-            using var key = ECDsa.Create();
-            key.ImportSubjectPublicKeyInfo(publicKeySpki, out _);
-            if (key.KeySize != 256) return false;
-            return key.VerifyData(data, signature, HashAlgorithmName.SHA256,
-                DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            try
+            {
+                using var key = ECDsa.Create();
+                key.ImportSubjectPublicKeyInfo(publicKeySpki, out _);
+                return key.KeySize == 256 &&
+                       key.VerifyData(data, signature, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            }
+            catch (CryptographicException) { return false; }
         }
 
-        /// <summary>Kiểm public key danh tính hợp lệ (đúng P-256, điểm nằm trên đường cong).</summary>
         public static bool IsValidIdentityKey(byte[] spki)
         {
             try
@@ -150,9 +206,8 @@ namespace networkApp
         }
 
         /// <summary>
-        /// "Safety number" kiểu Signal: 30 chữ số dẫn xuất từ public key CỦA CẢ HAI bên
-        /// (sắp xếp → hai máy ra cùng một dãy). Đọc to cho nhau qua điện thoại / gặp mặt:
-        /// khớp = chắc chắn không có kẻ đứng giữa. Băm lặp 5200 vòng để chống dò ngược.
+        /// Signal-style safety number: 30 digits from both identity keys (order-independent),
+        /// 5200 SHA-512 iterations against brute-force key grinding.
         /// </summary>
         public static string SafetyNumber(byte[] keyA, byte[] keyB)
         {
@@ -180,16 +235,13 @@ namespace networkApp
             return sb.ToString();
         }
 
-        /// <summary>
-        /// CHỈ cho Attack Lab (danh tính TẠM sinh trong phòng lab): mô phỏng kẻ tấn công đã đánh cắp
-        /// khóa dài hạn, để chứng minh traffic đã ghi lại vẫn không giải mã được (forward secrecy).
-        /// </summary>
+        /// <summary>Attack Lab only (software lab identities): simulates long-term key theft.</summary>
         internal ECParameters ExportPrivateForLab() => _identity.ExportParameters(includePrivateParameters: true);
 
         public void Dispose() => _identity.Dispose();
     }
 
-    /// <summary>Ghi file nguyên tử: ghi ra .tmp rồi đổi tên — mất điện giữa chừng không làm hỏng file cũ.</summary>
+    /// <summary>Write-then-rename so a crash never leaves a half-written file.</summary>
     internal static class AtomicFile
     {
         public static void WriteAllBytes(string path, byte[] data)
@@ -199,7 +251,6 @@ namespace networkApp
             File.Move(tmp, path, overwrite: true);
         }
 
-        public static void WriteAllText(string path, string text)
-            => WriteAllBytes(path, Encoding.UTF8.GetBytes(text));
+        public static void WriteAllText(string path, string text) => WriteAllBytes(path, Encoding.UTF8.GetBytes(text));
     }
 }

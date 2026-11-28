@@ -96,7 +96,7 @@ namespace networkApp
 
         public bool IsOnline => IsConnected || IsDiscovered;
 
-        /// <summary>0 = đang có phiên mã hóa, 1 = thấy trên mạng, 2 = offline.</summary>
+        /// <summary>0 = secure session, 1 = seen on the LAN, 2 = offline.</summary>
         public int Status => IsConnected ? 0 : IsDiscovered ? 1 : 2;
 
         public string StatusText => Localization.T(IsConnected ? "L_StSecure" : IsDiscovered ? "L_StOnline" : "L_StOffline");
@@ -136,6 +136,7 @@ namespace networkApp
 
         public byte[]? PublicKey { get; set; }
         public string? SessionId { get; set; }
+        public string? Suite { get; set; }
         public DateTime? LastSeen { get; set; }
 
         public void RefreshTexts() => OnPropertyChanged(nameof(StatusText));
@@ -155,7 +156,7 @@ namespace networkApp
         public TransferViewModel? Transfer { get; init; }
 
         private string _status = "";
-        /// <summary>Tin của mình: ⏳ đang gửi · ✓ đã ghi xuống kênh mã hóa · ✗ lỗi.</summary>
+        /// <summary>⏳ sending · ✓ written to the encrypted channel · ✗ failed.</summary>
         public string Status { get => _status; set => Set(ref _status, value); }
     }
 
@@ -215,7 +216,7 @@ namespace networkApp
                                             or TransferState.Reconnecting or TransferState.Paused;
         public bool CanOpen => _s.State == TransferState.Completed && !IsSend && _s.LocalPath is not null;
 
-        /// <summary>0 = đang chạy, 1 = xong, 2 = lỗi/hủy, 3 = chờ — để XAML tô màu.</summary>
+        /// <summary>Colour tone for XAML: 0 active · 1 done · 2 failed/cancelled · 3 waiting.</summary>
         public int Tone => _s.State switch
         {
             TransferState.Completed => 1,

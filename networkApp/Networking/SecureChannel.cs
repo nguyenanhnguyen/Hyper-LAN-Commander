@@ -5,125 +5,166 @@ using System.Text;
 
 namespace networkApp
 {
-    /// <summary>
-    /// Gói Hello (bắt tay) — gói DUY NHẤT đi dạng rõ. Không chứa bí mật nào:
-    /// Id/Eph là public key, Nonce là số ngẫu nhiên công khai.
-    /// </summary>
+    /// <summary>Handshake hello — the only plaintext message; carries public values only.</summary>
     internal sealed record HelloMsg(
-        string P,          // "HLC"
-        int V,             // version giao thức
-        byte[] Id,         // public key DANH TÍNH (ECDSA P-256, SubjectPublicKeyInfo) — bền vững
-        byte[] Eph,        // public key TẠM (ECDH P-256) — sinh mới cho MỖI kết nối → forward secrecy
-        byte[] Nonce,      // 32B ngẫu nhiên — mỗi phiên một transcript khác nhau
+        string P,
+        int V,
+        byte[] Id,        // long-term ECDSA P-256 identity (SPKI)
+        byte[] Eph,       // ephemeral ECDH P-256 (SPKI), fresh per connection
+        byte[] Nonce,     // 32 random bytes
         string Name,
-        int Port,          // cổng TCP đang lắng nghe (kết nối đến dùng cổng nguồn tạm)
-        Guid Instance);
+        int Port,
+        Guid Instance,
+        string[]? Kex,    // supported key-exchange suites, preference order
+        byte[]? Kem);     // initiator only: ML-KEM-768 encapsulation key
 
     /// <summary>
-    /// Bắt tay HLC2 — mô hình SIGMA / TLS 1.3 thu gọn, chạy song song 2 chiều (1-RTT):
+    /// HLC3 handshake — SIGMA-style, modelled on TLS 1.3 hybrid key exchange
+    /// (draft-ietf-tls-ecdhe-mlkem, SecP256r1MLKEM768).
     ///
-    ///   A ── Hello{IdA, EphA, NonceA} ──▶ B      (hai bên gửi ĐỒNG THỜI, không chờ nhau)
-    ///   A ◀── Hello{IdB, EphB, NonceB} ── B
-    ///        th  = SHA-256(transcript: helloInitiator ‖ helloResponder)
-    ///        Z   = ECDH(EphA, EphB)                      ← chỉ 2 bên tính được
-    ///        PRK = HKDF-Extract(salt = th, Z)
-    ///        k_i2r, k_r2i = HKDF-Expand(PRK, "HLC2 key i2r" / "HLC2 key r2i")
-    ///   A ── Sealed{Auth: SigA(th ‖ 'I')} ──▶ B   B kiểm bằng IdA → chắc chắn là A
-    ///   A ◀── Sealed{Auth: SigB(th ‖ 'R')} ── B   A kiểm bằng IdB → chắc chắn là B
+    ///   I → R  Hello{IdI, EphI, NonceI, Kex, Kem=ekI}
+    ///   R → I  Hello{IdR, EphR, NonceR, Kex}
+    ///   R → I  Kem{ct}                         ct, ss = ML-KEM.Encaps(ekI)
+    ///          th  = SHA-256(helloI ‖ helloR ‖ ct)
+    ///          ikm = ECDH(EphI, EphR) ‖ ss
+    ///          k_i2r, k_r2i = HKDF-SHA256(salt = th, ikm, info = suite)
+    ///   I ↔ R  Sealed{Auth: ECDSA(th ‖ role)}
     ///
-    /// Tính chất đạt được:
-    /// • Perfect Forward Secrecy: khóa tạm bị hủy ngay sau ECDH; lộ khóa danh tính sau này
-    ///   cũng KHÔNG giải mã được các phiên cũ đã bị ghi lại.
-    /// • Xác thực 2 chiều: chữ ký phủ lên toàn bộ transcript → MITM thay Eph/Nonce là lộ.
-    /// • Key confirmation: Auth đi trong Sealed → giải mã được nghĩa là cùng khóa.
-    /// • Khóa riêng mỗi chiều + nonce dạng bộ đếm → chống replay / đảo thứ tự / xóa gói.
+    /// Principles: ephemeral secrets only (forward secrecy); hybrid = secure if EITHER
+    /// primitive holds; everything negotiated is inside the signed transcript (no downgrade).
     /// </summary>
     internal static class Handshake
     {
         public const int NonceSize = 32;
+        public const string SuiteHybrid = "SecP256r1MLKEM768";
+        public const string SuiteClassical = "SecP256r1";
 
         public sealed record Keys(byte[] InitiatorToResponder, byte[] ResponderToInitiator,
-                                  byte[] Transcript, string SessionId);
+                                  byte[] Transcript, string SessionId, string Suite);
+
+        public static string[] LocalSuites(bool allowPq) =>
+            allowPq && MlKem768.IsSupported ? new[] { SuiteHybrid, SuiteClassical } : new[] { SuiteClassical };
 
         public static Keys Derive(ECDiffieHellman myEphemeral, byte[] theirEphemeralSpki,
-                                  ReadOnlySpan<byte> initiatorHello, ReadOnlySpan<byte> responderHello)
+                                  byte[] initiatorHello, byte[] responderHello,
+                                  byte[]? kemCiphertext, byte[]? kemSecret, Action<byte[]>? labTap = null)
         {
             using var other = ECDiffieHellman.Create();
-            other.ImportSubjectPublicKeyInfo(theirEphemeralSpki, out _); // CNG kiểm điểm nằm trên đường cong
-            if (other.KeySize != 256)
-                throw new CryptographicException("Ephemeral key không phải P-256");
+            other.ImportSubjectPublicKeyInfo(theirEphemeralSpki, out _);
+            if (other.KeySize != 256) throw new CryptographicException("Ephemeral key is not P-256");
 
             byte[] z = myEphemeral.DeriveRawSecretAgreement(other.PublicKey);
-            byte[] th = TranscriptHash(initiatorHello, responderHello);
-            byte[] prk = HKDF.Extract(HashAlgorithmName.SHA256, z, th);
+            labTap?.Invoke((byte[])z.Clone());
+            byte[] ikm = kemSecret is null ? z : Concat(z, kemSecret);
             try
             {
-                byte[] i2r = HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, "HLC2 key i2r"u8.ToArray());
-                byte[] r2i = HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, "HLC2 key r2i"u8.ToArray());
-                byte[] sid = HKDF.Expand(HashAlgorithmName.SHA256, prk, 6, "HLC2 session id"u8.ToArray());
-                return new Keys(i2r, r2i, th, Convert.ToHexString(sid));
+                return FromSecret(ikm, initiatorHello, responderHello, kemCiphertext,
+                                  kemSecret is null ? SuiteClassical : SuiteHybrid);
             }
             finally
             {
                 CryptographicOperations.ZeroMemory(z);
-                CryptographicOperations.ZeroMemory(prk);
+                CryptographicOperations.ZeroMemory(ikm);
+                if (kemSecret is not null) CryptographicOperations.ZeroMemory(kemSecret);
             }
         }
 
-        private static byte[] TranscriptHash(ReadOnlySpan<byte> initiatorHello, ReadOnlySpan<byte> responderHello)
+        /// <summary>Key schedule from the combined input keying material (also used by Attack Lab).</summary>
+        internal static Keys FromSecret(byte[] ikm, byte[] initiatorHello, byte[] responderHello,
+                                        byte[]? kemCiphertext, string suite)
         {
-            using var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            Span<byte> len = stackalloc byte[4];
-            h.AppendData("HLC2-transcript"u8);
-            BinaryPrimitives.WriteInt32BigEndian(len, initiatorHello.Length);
-            h.AppendData(len);
-            h.AppendData(initiatorHello);
-            BinaryPrimitives.WriteInt32BigEndian(len, responderHello.Length);
-            h.AppendData(len);
-            h.AppendData(responderHello);
-            return h.GetHashAndReset();
+            byte[] th = TranscriptHash(initiatorHello, responderHello, kemCiphertext ?? Array.Empty<byte>());
+            byte[] prk = HKDF.Extract(HashAlgorithmName.SHA256, ikm, th);
+            try
+            {
+                byte[] i2r = HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, Label($"HLC3 {suite} i2r"));
+                byte[] r2i = HKDF.Expand(HashAlgorithmName.SHA256, prk, 32, Label($"HLC3 {suite} r2i"));
+                return new Keys(i2r, r2i, th, Convert.ToHexString(th, 0, 6), suite);
+            }
+            finally { CryptographicOperations.ZeroMemory(prk); }
         }
 
-        /// <summary>Dữ liệu được ký: nhãn ngữ cảnh + vai trò + transcript (chống "phản chiếu" chữ ký).</summary>
-        public static byte[] AuthData(byte[] transcript, bool asInitiator)
+        private static byte[] TranscriptHash(ReadOnlySpan<byte> helloI, ReadOnlySpan<byte> helloR, ReadOnlySpan<byte> kemCt)
         {
-            byte[] label = Encoding.ASCII.GetBytes(asInitiator ? "HLC2-auth-I" : "HLC2-auth-R");
-            byte[] data = new byte[label.Length + transcript.Length];
-            label.CopyTo(data, 0);
-            transcript.CopyTo(data, label.Length);
-            return data;
+            using var h = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            h.AppendData("HLC3-transcript"u8);
+            Append(h, helloI);
+            Append(h, helloR);
+            Append(h, kemCt);
+            return h.GetHashAndReset();
+
+            static void Append(IncrementalHash h, ReadOnlySpan<byte> part)
+            {
+                Span<byte> len = stackalloc byte[4];
+                BinaryPrimitives.WriteInt32BigEndian(len, part.Length);
+                h.AppendData(len);
+                h.AppendData(part);
+            }
+        }
+
+        /// <summary>Signed data: context label ‖ role ‖ transcript (prevents reflection).</summary>
+        public static byte[] AuthData(byte[] transcript, bool asInitiator)
+            => Concat(Label(asInitiator ? "HLC3-auth-I" : "HLC3-auth-R"), transcript);
+
+        private static byte[] Label(string s) => Encoding.ASCII.GetBytes(s);
+
+        private static byte[] Concat(byte[] a, byte[] b)
+        {
+            var r = new byte[a.Length + b.Length];
+            a.CopyTo(r, 0);
+            b.CopyTo(r, a.Length);
+            return r;
         }
     }
 
     /// <summary>
-    /// Trạng thái mã hóa MỘT chiều của phiên. AES-256-GCM với nonce = bộ đếm 64-bit
-    /// (giống TLS 1.3): không gửi nonce trên dây, và bên nhận BẮT BUỘC đọc đúng thứ tự —
-    /// gói bị phát lại, bị xóa hay bị đảo đều làm tag sai → đóng kết nối (fail-closed).
-    /// Một instance AesGcm dùng cho cả phiên (không dựng lại key schedule mỗi gói).
-    /// KHÔNG thread-safe: chiều gửi chỉ dùng trong writer loop, chiều nhận trong reader loop.
+    /// One direction of a session: AES-256-GCM, implicit 64-bit counter nonce, key ratchet.
+    /// Principles: nonce never repeats; replay/reorder/drop break the counter and fail;
+    /// <see cref="Ratchet"/> is one-way (TLS 1.3 KeyUpdate) so past traffic survives a key leak.
+    /// Not thread-safe: Tx belongs to the writer loop, Rx to the reader loop.
     /// </summary>
     internal sealed class CipherState : IDisposable
     {
-        private readonly AesGcm _aes;
+        private byte[] _secret;
+        private AesGcm _aes;
         private ulong _counter;
 
-        /// <summary>Số thứ tự (= nonce) của record KẾ TIẾP — hiển thị trong Protocol Inspector.</summary>
         public ulong Counter => _counter;
+        public int Generation { get; private set; }
 
-        public CipherState(byte[] key)
+        public CipherState(byte[] trafficSecret)
         {
-            _aes = new AesGcm(key, Protocol.TagSize);
-            CryptographicOperations.ZeroMemory(key);
+            _secret = (byte[])trafficSecret.Clone();
+            CryptographicOperations.ZeroMemory(trafficSecret);
+            _aes = CreateAead(_secret);
+        }
+
+        private static AesGcm CreateAead(byte[] secret)
+        {
+            byte[] key = HKDF.Expand(HashAlgorithmName.SHA256, secret, 32, "HLC3 key"u8.ToArray());
+            try { return new AesGcm(key, Protocol.TagSize); }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+
+        /// <summary>secret' = HKDF-Expand(secret, "key update"); the old secret is erased.</summary>
+        public void Ratchet()
+        {
+            byte[] next = HKDF.Expand(HashAlgorithmName.SHA256, _secret, 32, "HLC3 key update"u8.ToArray());
+            CryptographicOperations.ZeroMemory(_secret);
+            _secret = next;
+            _aes.Dispose();
+            _aes = CreateAead(_secret);
+            _counter = 0;
+            Generation++;
         }
 
         private void NextNonce(Span<byte> nonce)
         {
             nonce[..4].Clear();
             BinaryPrimitives.WriteUInt64BigEndian(nonce[4..], _counter);
-            _counter = checked(_counter + 1); // 2^64 gói — không bao giờ quay vòng
+            _counter = checked(_counter + 1);
         }
 
-        /// <summary>Mã hóa tại chỗ (in-place) — plaintext và ciphertext dùng chung vùng nhớ.</summary>
         public void SealInPlace(Span<byte> data, Span<byte> tag, ReadOnlySpan<byte> aad)
         {
             Span<byte> nonce = stackalloc byte[12];
@@ -131,7 +172,7 @@ namespace networkApp
             _aes.Encrypt(nonce, data, data, tag, aad);
         }
 
-        /// <summary>Giải mã tại chỗ. Ném AuthenticationTagMismatchException nếu gói bị sửa/phát lại.</summary>
+        /// <summary>Throws AuthenticationTagMismatchException on any tampering.</summary>
         public void OpenInPlace(Span<byte> data, ReadOnlySpan<byte> tag, ReadOnlySpan<byte> aad)
         {
             Span<byte> nonce = stackalloc byte[12];
@@ -139,6 +180,10 @@ namespace networkApp
             _aes.Decrypt(nonce, data, tag, data, aad);
         }
 
-        public void Dispose() => _aes.Dispose();
+        public void Dispose()
+        {
+            _aes.Dispose();
+            CryptographicOperations.ZeroMemory(_secret);
+        }
     }
 }

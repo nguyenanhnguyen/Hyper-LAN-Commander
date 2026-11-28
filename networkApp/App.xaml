@@ -5,7 +5,7 @@
              StartupUri="MainWindow.xaml">
     <Application.Resources>
 
-        <!-- ================= BẢNG MÀU ================= -->
+        <!-- ================= PALETTE ================= -->
         <SolidColorBrush x:Key="SideBg" Color="#0F172A"/>
         <SolidColorBrush x:Key="SideCard" Color="#1E293B"/>
         <SolidColorBrush x:Key="SideHover" Color="#1E293B"/>
@@ -37,7 +37,7 @@
         <FontFamily x:Key="Mono">Cascadia Mono, Consolas</FontFamily>
         <BooleanToVisibilityConverter x:Key="B2V"/>
 
-        <!-- ================= NÚT ================= -->
+        <!-- ================= BUTTONS ================= -->
         <Style x:Key="BtnBase" TargetType="Button">
             <Setter Property="Foreground" Value="White"/>
             <Setter Property="Background" Value="{StaticResource Primary}"/>
@@ -111,7 +111,7 @@
             <Setter Property="FontSize" Value="12"/>
         </Style>
 
-        <!-- ================= Ô NHẬP (có placeholder qua Tag) ================= -->
+        <!-- ================= INPUT (placeholder via Tag) ================= -->
         <Style x:Key="Input" TargetType="TextBox">
             <Setter Property="Foreground" Value="{StaticResource Text}"/>
             <Setter Property="Background" Value="{StaticResource Surface}"/>
@@ -154,7 +154,7 @@
             <Setter Property="CaretBrush" Value="{StaticResource Accent}"/>
         </Style>
 
-        <!-- Chữ chọn/copy được nhưng trông như TextBlock -->
+        <!-- Selectable text that looks like a TextBlock -->
         <Style x:Key="SelectableText" TargetType="TextBox">
             <Setter Property="IsReadOnly" Value="True"/>
             <Setter Property="IsTabStop" Value="False"/>
@@ -172,7 +172,7 @@
             </Setter>
         </Style>
 
-        <!-- ================= PROGRESS BAR mảnh, bo tròn ================= -->
+        <!-- ================= SLIM PROGRESS BAR ================= -->
         <Style x:Key="SlimProgress" TargetType="ProgressBar">
             <Setter Property="Height" Value="6"/>
             <Setter Property="Foreground" Value="{StaticResource Primary}"/>
@@ -216,7 +216,7 @@
             </Setter>
         </Style>
 
-        <!-- ================= THANH CUỘN mảnh ================= -->
+        <!-- ================= SLIM SCROLLBAR ================= -->
         <Style TargetType="ScrollBar">
             <Setter Property="Width" Value="8"/>
             <Setter Property="MinWidth" Value="8"/>
@@ -245,7 +245,7 @@
             </Style.Triggers>
         </Style>
 
-        <!-- ================= BADGE nhỏ ================= -->
+        <!-- ================= BADGE ================= -->
         <Style x:Key="Pill" TargetType="Border">
             <Setter Property="CornerRadius" Value="6"/>
             <Setter Property="Padding" Value="6,1"/>

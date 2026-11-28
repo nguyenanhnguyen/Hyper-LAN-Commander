@@ -10,14 +10,11 @@ using System.Threading.Tasks;
 namespace networkApp.Security
 {
     /// <summary>
-    /// IDS thu nhỏ cho LAN (cùng ý tưởng với arpwatch / XArp), chạy nền mỗi 4 giây, không cần admin:
-    ///
-    ///  • GATEWAY MAC ĐỔI — dấu hiệu kinh điển của ARP spoofing: kẻ tấn công gửi ARP reply giả
-    ///    "IP router là MAC của tao" để mọi traffic ra Internet đi qua máy hắn (MITM).
-    ///  • MỘT MAC GIỮ NHIỀU IP, trong đó có IP gateway — chữ ký của công cụ như arpspoof/Bettercap/Ettercap.
-    ///  • IP ĐỔI MAC — xung đột IP hoặc thiết bị bị thay.
-    ///  • THIẾT BỊ MỚI vào mạng (MAC chưa từng thấy) — phát hiện máy lạ cắm vào LAN.
-    ///  • GATEWAY / DNS SERVER của máy mình đổi — dấu hiệu DHCP giả (rogue DHCP) hoặc malware đổi DNS.
+    /// Passive LAN IDS (arpwatch / XArp class), every 4 s, no elevation.
+    /// Detects: gateway MAC change (ARP spoofing), a foreign MAC claiming the gateway IP
+    /// (arpspoof/Bettercap signature), proxy ARP (client isolation), IP ownership changes,
+    /// new devices, gateway/DNS changes (rogue DHCP, DNS hijack).
+    /// Principle: baseline first, then alert on deviation — never on a single snapshot.
     /// </summary>
     public sealed class ThreatMonitor : IDisposable
     {
@@ -25,7 +22,7 @@ namespace networkApp.Security
         private readonly CancellationTokenSource _cts = new();
         private readonly Dictionary<string, string> _ipToMac = new();     // ip → mac (baseline)
         private readonly HashSet<string> _knownMacs = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> _gatewayMac = new();  // gatewayIp → mac (lần gần nhất)
+        private readonly Dictionary<string, string> _gatewayMac = new();  // gatewayIp → latest MAC
         private readonly Dictionary<string, string> _firstGatewayMac = new(); // gatewayIp → mac (baseline)
         private string _netSignature = "";
         private bool _baselined;
@@ -50,7 +47,7 @@ namespace networkApp.Security
             }
         }
 
-        /// <summary>Một vòng kiểm tra (public để Security Center bấm "kiểm tra ngay").</summary>
+        /// <summary>One sweep (also callable on demand).</summary>
         public void Tick()
         {
             lock (_tickLock) TickLocked();
@@ -89,17 +86,13 @@ namespace networkApp.Security
             }
             GatewayInfo = string.Join(", ", gwInfo);
 
-            // ----- 2. Một MAC giữ nhiều IP, trong đó có gateway -----
-            // Hai khả năng cho cùng một hình ảnh trong bảng ARP:
-            //  (a) PROXY ARP: chính router/AP trả lời ARP thay cho các máy khác (Wi-Fi bật client
-            //      isolation — quán cà phê, khách sạn, campus). MAC chung = MAC gateway ỔN ĐỊNH từ baseline.
-            //  (b) ARP POISONING: máy kẻ tấn công nhận cả IP gateway lẫn IP của chính nó.
-            //      MAC chung KHÁC MAC gateway ban đầu (đã bắt ở bước 1) hoặc ta không có baseline sạch.
+            // ----- 2. One MAC answering for the gateway and other IPs -----
+            // Proxy ARP (client isolation) keeps the BASELINE gateway MAC; poisoning shows a DIFFERENT one.
             foreach (var g in table.GroupBy(e => e.Mac, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
             {
                 var ips = g.Select(e => e.Address).ToList();
                 var gwIp = ips.FirstOrDefault(ip => gateways.Any(gw => gw.Equals(ip)));
-                if (gwIp is null || !_baselined) continue; // không dính gateway (máy ảo/alias) hoặc chưa có baseline
+                if (gwIp is null || !_baselined) continue; // no gateway involved (VMs/aliases) or no baseline yet
                 string others = string.Join(", ", ips.Where(ip => !ip.Equals(gwIp)));
                 _firstGatewayMac.TryGetValue(gwIp.ToString(), out string? first);
                 bool stableGatewayMac = first is not null && first.Equals(g.Key, StringComparison.OrdinalIgnoreCase);
@@ -120,7 +113,7 @@ namespace networkApp.Security
                         dedupeKey: $"multi:{g.Key}");
             }
 
-            // ----- 3. IP đổi MAC / 4. thiết bị mới -----
+            // ----- 3. IP ownership change / 4. new device -----
             foreach (var e in table)
             {
                 string ip = e.Address.ToString();
@@ -170,7 +163,7 @@ namespace networkApp.Security
                         $"Trước: {_netSignature}\nNay: {sig}\nBình thường nếu bạn vừa đổi mạng. Nếu không: nghi DHCP giả (rogue DHCP) hoặc malware đổi DNS.",
                         $"Before: {_netSignature}\nNow: {sig}\nNormal if you just switched networks. Otherwise: possible rogue DHCP or DNS-hijacking malware."),
                     dedupeKey: "netcfg:" + sig);
-                // Đổi mạng thật → làm lại baseline ARP để không báo động giả hàng loạt
+                // Real network change: rebuild the ARP baseline instead of raising a storm of false alerts
                 _gatewayMac.Clear();
                 _firstGatewayMac.Clear();
                 _ipToMac.Clear();

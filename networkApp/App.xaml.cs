@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
@@ -12,7 +12,7 @@ namespace networkApp
 
         protected override void OnStartup(StartupEventArgs e)
         {
-            // Lưới an toàn: một lỗi bất ngờ ở UI không được làm sập app (và mất transfer đang chạy)
+            // Safety net: a UI fault must not kill the app (or running transfers).
             DispatcherUnhandledException += OnDispatcherUnhandledException;
             TaskScheduler.UnobservedTaskException += (_, args) =>
             {
@@ -30,7 +30,7 @@ namespace networkApp
         {
             Log(e.Exception);
             e.Handled = true;
-            // Lỗi khi dựng cửa sổ chính (vd. không mở được cổng mạng) → báo rồi thoát hẳn
+            // Startup failure (e.g. no usable port): report and exit.
             bool fatal = MainWindow is null || !MainWindow.IsLoaded;
             MessageBox.Show(e.Exception.Message, Localization.T("L_Fatal"), MessageBoxButton.OK,
                 fatal ? MessageBoxImage.Error : MessageBoxImage.Warning);
