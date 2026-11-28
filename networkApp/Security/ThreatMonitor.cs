@@ -57,8 +57,8 @@ namespace networkApp.Security
 
         private void TickLocked()
         {
-            var gateways = CurrentGateways();
-            CheckNetworkConfig(gateways);
+            var (gateways, dns) = ReadNetworkConfig();
+            CheckNetworkConfig(gateways, dns);
 
             var table = NetNative.GetArpTable()
                 .Where(e => e.IsUsable && !Knowledge.IsMulticastOrBroadcastMac(e.Mac) && Knowledge.IsAuditable(e.Address))
@@ -141,19 +141,8 @@ namespace networkApp.Security
             try { Updated?.Invoke(); } catch { }
         }
 
-        private void CheckNetworkConfig(List<IPAddress> gateways)
+        private void CheckNetworkConfig(List<IPAddress> gateways, List<string> dns)
         {
-            var dns = new List<string>();
-            try
-            {
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces()
-                             .Where(n => n.OperationalStatus == OperationalStatus.Up &&
-                                         n.NetworkInterfaceType != NetworkInterfaceType.Loopback))
-                    dns.AddRange(ni.GetIPProperties().DnsAddresses
-                        .Where(a => a.AddressFamily == AddressFamily.InterNetwork).Select(a => a.ToString()));
-            }
-            catch { }
-
             string sig = $"gw={string.Join(",", gateways.Select(g => g.ToString()).OrderBy(x => x))};dns={string.Join(",", dns.Distinct().OrderBy(x => x))}";
             if (_baselined && sig != _netSignature)
             {
@@ -171,18 +160,26 @@ namespace networkApp.Security
             _netSignature = sig;
         }
 
-        private static List<IPAddress> CurrentGateways()
+        /// <summary>Gateways and DNS servers of all live NICs from a single enumeration (it runs every 4 s).</summary>
+        private static (List<IPAddress> Gateways, List<string> Dns) ReadNetworkConfig()
         {
+            var gateways = new List<IPAddress>();
+            var dns = new List<string>();
             try
             {
-                return NetworkInterface.GetAllNetworkInterfaces()
-                    .Where(n => n.OperationalStatus == OperationalStatus.Up)
-                    .SelectMany(n => n.GetIPProperties().GatewayAddresses)
-                    .Select(g => g.Address)
-                    .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !a.Equals(IPAddress.Any))
-                    .Distinct().ToList();
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    var props = ni.GetIPProperties();
+                    foreach (var g in props.GatewayAddresses)
+                        if (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any) && !gateways.Contains(g.Address))
+                            gateways.Add(g.Address);
+                    foreach (var a in props.DnsAddresses)
+                        if (a.AddressFamily == AddressFamily.InterNetwork) dns.Add(a.ToString());
+                }
             }
-            catch { return new List<IPAddress>(); }
+            catch { }
+            return (gateways, dns);
         }
 
         public void Dispose() => _cts.Cancel();

@@ -17,6 +17,7 @@ using System.Security.Cryptography;
 using networkApp;
 
 if (args.Contains("security")) return await SecurityTests.RunAsync();
+if (args.Contains("bench")) return await Benchmarks.RunAsync();
 bool only(string n) => args.Length == 0 || args.Any(a => n.Contains(a, StringComparison.OrdinalIgnoreCase));
 string root = Path.Combine(Path.GetTempPath(), "hlc-tests-" + Environment.ProcessId);
 Directory.CreateDirectory(root);

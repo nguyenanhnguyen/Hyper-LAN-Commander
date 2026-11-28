@@ -69,7 +69,7 @@ namespace networkApp.Security
 
             // ---------- 1. ICMP sweep ----------
             int done = 0;
-            var sem = new SemaphoreSlim(128);
+            var sem = new SemaphoreSlim(256); // a /24 in one 600 ms wave
             var tasks = new List<Task>();
             for (uint i = 0; i < total; i++)
             {
@@ -121,15 +121,16 @@ namespace networkApp.Security
             var live = hosts.Values.OrderBy(h => Knowledge.ToUInt(h.Ip)).ToList();
             int hostDone = 0;
             progress.Report(new ScanProgress("ports", 0, live.Count));
-            var hostSem = new SemaphoreSlim(8);
+            var hostSem = new SemaphoreSlim(16);
             await Task.WhenAll(live.Select(async h =>
             {
                 await hostSem.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    h.HostName = await ReverseDnsAsync(h.Ip, ct).ConfigureAwait(false);
-                    onHost(h);
+                    // rDNS (LLMNR/NetBIOS fallback can take 1.5 s) overlaps the port scan instead of preceding it.
+                    var dns = ReverseDnsAsync(h.Ip, ct);
                     await ScanPortsAsync(h, ct).ConfigureAwait(false);
+                    h.HostName = await dns.ConfigureAwait(false);
                     h.PortsScanned = true;
                     onHost(h);
                 }
@@ -174,15 +175,20 @@ namespace networkApp.Security
 
         // ==================== Ports & probes ====================
 
+        /// <summary>
+        /// Connect timeout from the measured RTT: 4×RTT + 300 ms, 500..1200 ms. Fast LANs stop waiting on
+        /// filtered ports sooner; slow Wi-Fi gets more time than a fixed value would give. No ping → 800 ms.
+        /// </summary>
+        internal static int ConnectTimeout(int pingMs) => pingMs < 0 ? 800 : Math.Clamp(pingMs * 4 + 300, 500, 1200);
+
         private static async Task ScanPortsAsync(HostResult h, CancellationToken ct)
         {
-            var sem = new SemaphoreSlim(24);
+            int timeout = ConnectTimeout(h.PingMs);
             var found = new ConcurrentBag<ServiceFinding>();
+            // The whole catalogue at once (~30 sockets per host) — one timeout wave instead of two.
             await Task.WhenAll(Knowledge.Ports.Select(async p =>
             {
-                await sem.WaitAsync(ct).ConfigureAwait(false);
-                try { if (await ProbeAsync(h.Ip, p, ct).ConfigureAwait(false) is { } f) found.Add(f); }
-                finally { sem.Release(); }
+                if (await ProbeAsync(h.Ip, p, ct, timeout).ConfigureAwait(false) is { } f) found.Add(f);
             })).ConfigureAwait(false);
             lock (h.Services)
             {
@@ -192,12 +198,12 @@ namespace networkApp.Security
         }
 
         /// <summary>Full TCP handshake (no raw sockets / admin), then a protocol-specific, read-mostly probe.</summary>
-        internal static async Task<ServiceFinding?> ProbeAsync(IPAddress ip, PortInfo p, CancellationToken ct)
+        internal static async Task<ServiceFinding?> ProbeAsync(IPAddress ip, PortInfo p, CancellationToken ct, int connectTimeoutMs = 800)
         {
             using var client = new TcpClient(AddressFamily.InterNetwork);
             using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                cts.CancelAfter(700);
+                cts.CancelAfter(connectTimeoutMs);
                 try { await client.ConnectAsync(ip, p.Port, cts.Token).ConfigureAwait(false); }
                 catch { return null; }
             }
@@ -230,7 +236,8 @@ namespace networkApp.Security
                         banner = await ProbeHyperLanAsync(stream).ConfigureAwait(false);
                         break;
                     default:
-                        banner = await ReadBannerAsync(stream, 900).ConfigureAwait(false);
+                        // Server-speaks-first services get the full wait; client-first ones (RDP, SQL, ...) a short one.
+                        banner = await ReadBannerAsync(stream, ServerSpeaksFirst.Contains(p.Port) ? 900 : 250).ConfigureAwait(false);
                         if (banner.StartsWith("SSH-1.", StringComparison.Ordinal))
                         {
                             issues.Add(P("SSH phiên bản 1 — đã bị phá, phải nâng cấp", "SSH protocol 1 — broken, upgrade now"));
@@ -242,6 +249,8 @@ namespace networkApp.Security
             catch { }
             return new ServiceFinding(p.Port, p.Service, risk, banner, issues);
         }
+
+        private static readonly HashSet<int> ServerSpeaksFirst = [21, 22, 23, 25, 110, 143, 3306, 5900];
 
         private static async Task<string> ReadBannerAsync(NetworkStream s, int timeoutMs)
         {

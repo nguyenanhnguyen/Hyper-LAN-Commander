@@ -435,7 +435,9 @@
                          ItemTemplateSelector="{StaticResource ChatSelector}"
                          ItemContainerStyle="{StaticResource MessageItem}"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.CanContentScroll="False"
+                         ScrollViewer.CanContentScroll="True"
+                         VirtualizingPanel.IsVirtualizing="True"
+                         VirtualizingPanel.VirtualizationMode="Standard"
                          VirtualizingPanel.ScrollUnit="Pixel"/>
 
                 <!-- Empty state -->

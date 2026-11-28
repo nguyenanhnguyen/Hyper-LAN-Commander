@@ -95,7 +95,8 @@ namespace networkApp
             FillInterfaces();
             UpdateEventsEmpty();
             RefreshOverview();
-            _ = RunAuditAsync();
+            // After first paint: the audit spawns netsh and walks the registry; it must not compete with startup.
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () => _ = RunAuditAsync());
         }
 
         // =====================================================================

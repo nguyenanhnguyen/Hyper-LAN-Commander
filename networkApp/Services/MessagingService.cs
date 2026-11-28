@@ -875,10 +875,12 @@ namespace networkApp
                         : "CLASSICAL: ECDHE(P-256) → HKDF-SHA256(salt = transcript) → k_i2r, k_r2i · ephemeral key destroyed"));
             }
 
-            // Auth must be the first sealed record: enqueue before releasing the writer.
+            // Release the writer first so the KEM ciphertext leaves before we sign: both peers then sign in
+            // parallel (a TPM signature costs ~90 ms). Auth is still the first sealed record — nothing else can
+            // be queued before authentication.
+            c.KeysReady.TrySetResult();
             byte[] sig = _crypto.Sign(Handshake.AuthData(keys.Transcript, c.IsInitiator));
             TryEnqueueHigh(c, new OutFrame(PacketType.Auth, sig, 0, sig.Length, false, null), allowBeforeAuth: true);
-            c.KeysReady.TrySetResult();
         }
 
         private static void VerifyAuth(Connection c, ReadOnlySpan<byte> signature)
@@ -1108,7 +1110,6 @@ namespace networkApp
                                  ReadOnlySpan<byte> cipherPreview, int payloadLen,
                                  ref int agg, ref long aggBytes, ref long aggTick)
         {
-            string gen = $"g{(outgoing ? c.Tx?.Generation : c.Rx?.Generation) ?? 0}";
             if (inner is PacketType.FileChunk or PacketType.LinkProbe)
             {
                 agg++;
@@ -1119,7 +1120,7 @@ namespace networkApp
                 int n = agg; long b = aggBytes;
                 agg = 0; aggBytes = 0;
                 Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), outgoing, "Sealed", inner, (int)Math.Min(b, int.MaxValue),
-                    seq, Convert.ToHexString(cipherPreview), $"{n} bulk records · {b / 1024} KB · key {gen}", n));
+                    seq, Convert.ToHexString(cipherPreview), $"{n} bulk records · {b / 1024} KB · key {KeyGen(c, outgoing)}", n));
                 return;
             }
             string what = inner switch
@@ -1132,8 +1133,10 @@ namespace networkApp
                 _ => inner.ToString(),
             };
             Emit(new FrameTrace(DateTime.Now, c.Id, PeerLabel(c), outgoing, "Sealed", inner, wire, seq,
-                Convert.ToHexString(cipherPreview), $"{what} · {payloadLen} B padded to {wire - Protocol.HeaderSize - Protocol.TagSize} B · key {gen}"));
+                Convert.ToHexString(cipherPreview), $"{what} · {payloadLen} B padded to {wire - Protocol.HeaderSize - Protocol.TagSize} B · key {KeyGen(c, outgoing)}"));
         }
+
+        private static string KeyGen(Connection c, bool outgoing) => $"g{(outgoing ? c.Tx?.Generation : c.Rx?.Generation) ?? 0}";
 
         private static void Raise(Action a)
         {

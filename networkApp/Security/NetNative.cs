@@ -92,16 +92,6 @@ namespace networkApp.Security
         public static List<ListeningSocket> GetListeners()
         {
             var result = new List<ListeningSocket>();
-            var names = new Dictionary<int, string>();
-
-            string Proc(int pid)
-            {
-                if (names.TryGetValue(pid, out var n)) return n;
-                try { n = pid == 0 ? "Idle" : pid == 4 ? "System" : Process.GetProcessById(pid).ProcessName; }
-                catch { n = "?"; }
-                names[pid] = n;
-                return n;
-            }
 
             // TCP IPv4: MIB_TCPROW_OWNER_PID = state, localAddr, localPort, remoteAddr, remotePort, pid (6 × 4B)
             result.AddRange(WithTable((IntPtr b, ref int s) => GetExtendedTcpTable(b, ref s, true, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0),
@@ -127,8 +117,17 @@ namespace networkApp.Security
                     ReadV6(row), Port(Marshal.ReadInt32(row + 20)), Marshal.ReadInt32(row + 24), "")),
                 new List<ListeningSocket>()));
 
+            // One process snapshot, taken after the tables so every owner seen above is in it
+            // (GetProcessById would re-enumerate all processes for each PID).
+            var names = new Dictionary<int, string> { [0] = "Idle", [4] = "System" };
+            try
+            {
+                foreach (var p in Process.GetProcesses())
+                    using (p) names.TryAdd(p.Id, p.ProcessName);
+            }
+            catch { }
             for (int i = 0; i < result.Count; i++)
-                result[i] = result[i] with { ProcessName = Proc(result[i].Pid) };
+                result[i] = result[i] with { ProcessName = names.TryGetValue(result[i].Pid, out var n) ? n : "?" };
             return result;
         }
 
