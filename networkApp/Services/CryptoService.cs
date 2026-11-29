@@ -9,8 +9,8 @@ namespace networkApp
 
     /// <summary>
     /// Long-term device identity (ECDSA P-256). Identity is the key, never the address.
-    /// Principles: signing only (session secrecy comes from ephemeral KEMs); private key
-    /// non-exportable in TPM 2.0 when available, otherwise DPAPI-wrapped at rest;
+    /// Used for signing only; session secrecy comes from the ephemeral key exchange. The private
+    /// key is non-exportable in TPM 2.0 when available, otherwise DPAPI-wrapped at rest;
     /// fingerprint = first 64 bits of SHA-256(SPKI).
     /// </summary>
     public sealed class CryptoService : IDisposable

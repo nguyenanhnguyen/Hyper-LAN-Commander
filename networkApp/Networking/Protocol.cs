@@ -41,7 +41,7 @@ namespace networkApp
 
     /// <summary>
     /// Framing: [1B RecordType][4B LE body length][body].
-    /// Principles: validate length before allocating; header is AEAD-authenticated (AAD).
+    /// Lengths are validated before allocation; the header is authenticated as AEAD associated data.
     /// </summary>
     public static class Protocol
     {

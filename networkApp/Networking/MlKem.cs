@@ -7,8 +7,8 @@ namespace networkApp
 {
     /// <summary>
     /// ML-KEM-768 (FIPS 203) through Windows CNG (bcrypt.dll, Windows 11 24H2+ / Server 2025).
-    /// Principle: use the OS-validated implementation, never a hand-rolled one; degrade
-    /// gracefully to classical ECDHE where unavailable (negotiated, downgrade-protected).
+    /// Uses the OS implementation rather than a hand-written one. Where it is missing, the handshake
+    /// negotiates classical ECDHE; the negotiation is covered by the signed transcript.
     /// </summary>
     internal sealed class MlKem768 : IDisposable
     {

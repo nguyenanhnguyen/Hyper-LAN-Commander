@@ -5,8 +5,8 @@ namespace networkApp
 {
     /// <summary>
     /// Sanitizes peer-controlled identifiers (host names, file names) before display or use.
-    /// Principle: an identifier must render exactly as it is — strip control and Unicode
-    /// format characters (bidi overrides such as U+202E, zero-width joiners), which enable
+    /// An identifier must render as what it is, so control and Unicode format characters
+    /// (bidi overrides such as U+202E, zero-width joiners) are removed; they enable
     /// "invoice‮fdp.exe" → "invoiceexe.pdf" extension spoofing (CWE-451).
     /// Free text (chat) is not passed through here: RTL languages legitimately need bidi marks.
     /// </summary>

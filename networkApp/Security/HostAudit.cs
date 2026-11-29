@@ -29,7 +29,7 @@ namespace networkApp.Security
     /// Local attack-surface audit, read-only, no elevation required.
     /// Covers: listening sockets with owning process, firewall per profile, network category,
     /// Wi-Fi security, and CIS-benchmark controls that matter on a LAN (LLMNR/NBT-NS, SMBv1,
-    /// SMB signing, RDP/NLA). Principle: every finding states the risk and the fix.
+    /// SMB signing, RDP/NLA). Each finding states the risk and the fix.
     /// </summary>
     public static class HostAudit
     {
@@ -50,7 +50,7 @@ namespace networkApp.Security
             foreach (var (profile, on) in fw)
                 if (on == false)
                     findings.Add(new AuditFinding(profile == "Public" ? Severity.Critical : Severity.High,
-                        P($"Windows Firewall TẮT ở profile {profile}", $"Windows Firewall is OFF for the {profile} profile"),
+                        P($"Windows Firewall đang tắt ở profile {profile}", $"Windows Firewall is off for the {profile} profile"),
                         P("Mọi dịch vụ đang lắng nghe đều lộ cho cả mạng. Bật lại trong Windows Security → Firewall.",
                           "Every listening service is reachable by the whole network. Re-enable it in Windows Security → Firewall.")));
 
@@ -67,8 +67,8 @@ namespace networkApp.Security
                 else if (cat == "Public")
                     findings.Add(new AuditFinding(Severity.Info,
                         P($"Mạng \"{name}\" ở chế độ Public", $"Network \"{name}\" is set to Public"),
-                        P("Phù hợp cho Wi-Fi không tin cậy. Firewall có thể chặn kết nối ĐẾN của Hyper-LAN nếu app chỉ được phép ở Private.",
-                          "Right for untrusted Wi-Fi. The firewall may block INBOUND Hyper-LAN connections if the app is only allowed on Private.")));
+                        P("Phù hợp cho Wi-Fi không tin cậy. Firewall có thể chặn kết nối đến của Hyper-LAN nếu app chỉ được phép ở Private.",
+                          "Right for untrusted Wi-Fi. The firewall may block inbound Hyper-LAN connections if the app is only allowed on Private.")));
             }
 
             // ---------- Wi-Fi ----------
@@ -86,9 +86,9 @@ namespace networkApp.Security
                 string a = wifi.Authentication.ToUpperInvariant(), c = wifi.Cipher.ToUpperInvariant();
                 if (a.Contains("OPEN") || c == "NONE")
                     findings.Add(new AuditFinding(Severity.Critical,
-                        P($"Wi-Fi \"{wifi.Ssid}\" KHÔNG mã hóa", $"Wi-Fi \"{wifi.Ssid}\" is UNENCRYPTED"),
-                        P("Ai trong tầm sóng cũng bắt được gói tin. Hyper-LAN vẫn an toàn nhờ E2E; các ứng dụng khác thì không.",
-                          "Anyone in range can capture traffic. Hyper-LAN stays safe (E2E); other apps may not.")));
+                        P($"Wi-Fi \"{wifi.Ssid}\" không mã hóa", $"Wi-Fi \"{wifi.Ssid}\" is unencrypted"),
+                        P("Ai trong tầm sóng cũng bắt được gói tin. Lưu lượng Hyper-LAN được mã hóa đầu-cuối; lưu lượng của ứng dụng khác có thể không.",
+                          "Anyone in range can capture traffic. Hyper-LAN traffic is end-to-end encrypted; other applications' traffic may not be.")));
                 else if (c.Contains("WEP") || a.Contains("WEP"))
                     findings.Add(new AuditFinding(Severity.Critical, "WEP",
                         P("WEP bị bẻ trong vài phút (FMS/PTW). Chuyển sang WPA2/WPA3.", "WEP is crackable in minutes (FMS/PTW). Switch to WPA2/WPA3.")));
@@ -184,7 +184,7 @@ namespace networkApp.Security
             findings.Add(nla
                 ? new AuditFinding(Severity.Low, P("Remote Desktop đang bật (có NLA)", "Remote Desktop enabled (NLA on)"),
                     P("Giới hạn tài khoản được phép và chỉ mở trong mạng tin cậy.", "Restrict allowed accounts and expose only to trusted networks."))
-                : new AuditFinding(Severity.High, P("Remote Desktop bật nhưng KHÔNG có NLA", "Remote Desktop enabled WITHOUT NLA"),
+                : new AuditFinding(Severity.High, P("Remote Desktop bật nhưng không có NLA", "Remote Desktop enabled without NLA"),
                     P("Màn hình đăng nhập lộ trước khi xác thực — bề mặt cho BlueKeep và dò mật khẩu. Bật Network Level Authentication.",
                       "Login screen exposed pre-authentication — BlueKeep-class and brute-force surface. Enable Network Level Authentication.")));
         }

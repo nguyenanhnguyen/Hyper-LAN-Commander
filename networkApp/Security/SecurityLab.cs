@@ -22,11 +22,10 @@ namespace networkApp.Security
                                    LabOutcome Outcome, string Evidence, long ElapsedMs);
 
     /// <summary>
-    /// Attack Lab — claims are proven by measurement, not asserted.
-    /// Two real nodes (Alice → Bob) on 127.0.0.1 with throw-away identities, a record-aware MITM
+    /// Attack Lab: two real nodes (Alice → Bob) on 127.0.0.1 with throw-away identities, a record-aware MITM
     /// proxy in between, and one scenario per classic attack. Where meaningful, a control run shows
     /// the attack technique itself works (so "blocked" is not an artefact of a broken test).
-    /// Principles: fully isolated (loopback, temp dirs, private discovery port), deterministic evidence.
+    /// Runs isolated (loopback, temp dirs, private discovery port) and produces deterministic evidence.
     /// </summary>
     public sealed class SecurityLab
     {
@@ -223,7 +222,7 @@ namespace networkApp.Security
             return new LabResult("keysub",
                 P("MITM chủ động: tráo khóa Diffie-Hellman", "Active MITM: Diffie-Hellman key substitution"),
                 P("Mallory thay khóa ECDH tạm trong Hello của Alice bằng khóa của mình.", "Mallory swaps Alice's ephemeral ECDH key in her Hello for his own."),
-                P("Cả hai Hello nằm trong transcript được KÝ và làm salt cho KDF.", "Both Hellos are in the SIGNED transcript that salts the KDF."),
+                P("Cả hai Hello nằm trong transcript được ký, transcript này cũng là salt của KDF.", "Both Hellos are in the signed transcript, which also salts the KDF."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
                 P($"Bob từ chối: {string.Join(",", bob.Rejected.Distinct())} · Alice: {Short(err)} · 0 byte dữ liệu người dùng bị lộ.",
                   $"Bob refused: {string.Join(",", bob.Rejected.Distinct())} · Alice: {Short(err)} · 0 user bytes exposed."), 0);
@@ -274,7 +273,7 @@ namespace networkApp.Security
             if (!MlKem768.IsSupported) return Skipped("pqdowngrade", P("Hạ cấp hậu lượng tử", "Post-quantum downgrade"));
             using var bob = new LabNode(dir, "bob");
             using var alice = new LabNode(dir, "alice");
-            // Strip ML-KEM in BOTH directions so each side believes the other is classical-only.
+            // Strip ML-KEM in both directions so each side believes the other is classical-only.
             var strip = RewriteHello(json => { json.AsObject().Remove("Kem"); json["Kex"] = new JsonArray(Handshake.SuiteClassical); });
             using var proxy = new LabProxy(bob.Port, strip, strip);
             alice.Msg.AddEndpoint(bob.Fp, proxy.EndPoint);
@@ -284,8 +283,8 @@ namespace networkApp.Security
             bool ok = bob.Texts.IsEmpty && bob.Rejected.Contains(CloseReason.AuthFailed);
             return new LabResult("pqdowngrade",
                 P("Hạ cấp hậu lượng tử (xóa ML-KEM)", "Post-quantum downgrade (strip ML-KEM)"),
-                P("Proxy xóa khóa ML-KEM và danh sách suite ở CẢ HAI chiều để ép về ECDH thuần (dễ bị máy tính lượng tử phá).",
-                  "Proxy removes the ML-KEM key and suite list in BOTH directions to force pure ECDH (quantum-breakable)."),
+                P("Proxy xóa khóa ML-KEM và danh sách suite ở cả hai chiều để ép về ECDH thuần (dễ bị máy tính lượng tử phá).",
+                  "Proxy removes the ML-KEM key and suite list in both directions to force pure ECDH (quantum-breakable)."),
                 P("Danh sách suite nằm trong transcript đã ký → mỗi bên thấy transcript khác nhau → chữ ký sai.",
                   "Suite lists are in the signed transcript → the sides see different transcripts → signatures fail."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
@@ -308,10 +307,10 @@ namespace networkApp.Security
                 P("Thu trước – giải mã sau (đối thủ lượng tử)", "Harvest now, decrypt later (quantum adversary)"),
                 P("Ghi lại phiên hôm nay; giả lập máy tính lượng tử tương lai bằng cách trao cho kẻ tấn công bí mật ECDH thật, rồi giải mã.",
                   "Record today's session; simulate a future quantum computer by handing the attacker the real ECDH secret, then decrypt."),
-                P("Trao đổi khóa hybrid ECDHE-P256 + ML-KEM-768 (FIPS 203): an toàn nếu MỘT trong hai còn đứng vững.",
+                P("Trao đổi khóa hybrid ECDHE-P256 + ML-KEM-768 (FIPS 203): an toàn nếu ít nhất một trong hai còn đứng vững.",
                   "Hybrid ECDHE-P256 + ML-KEM-768 (FIPS 203): secure while EITHER primitive holds."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
-                P($"Đối chứng — phiên chỉ ECDH: {(classical ? "BỊ GIẢI MÃ" : "không giải mã được")} · phiên hybrid ML-KEM: {(hybrid ? "BỊ GIẢI MÃ" : "0 byte khôi phục được")}.",
+                P($"Đối chứng — phiên chỉ ECDH: {(classical ? "bị giải mã" : "không giải mã được")} · phiên hybrid ML-KEM: {(hybrid ? "bị giải mã" : "0 byte khôi phục được")}.",
                   $"Control — ECDH-only session: {(classical ? "DECRYPTED" : "not decrypted")} · hybrid ML-KEM session: {(hybrid ? "DECRYPTED" : "0 bytes recovered")}."), 0);
         }
 
@@ -332,7 +331,7 @@ namespace networkApp.Security
             return TryOpen(keys.InitiatorToResponder, firstSealed);
         }
 
-        /// <summary>Record, then steal BOTH long-term private keys; try every ECDH combination seen on the wire.</summary>
+        /// <summary>Record, then steal both long-term private keys; try every ECDH combination seen on the wire.</summary>
         private async Task<LabResult> ForwardSecrecy(string dir, CancellationToken ct)
         {
             using var bob = new LabNode(dir, "bob");
@@ -363,10 +362,10 @@ namespace networkApp.Security
 
             bool ok = cracked == 0;
             return new LabResult("pfs",
-                P("Forward secrecy: lộ khóa dài hạn của CẢ HAI máy", "Forward secrecy: BOTH long-term keys stolen"),
+                P("Forward secrecy: lộ khóa dài hạn của cả hai máy", "Forward secrecy: both long-term keys stolen"),
                 P("Ghi phiên, sau đó lấy cắp khóa danh tính của Alice và Bob, thử mọi tổ hợp ECDH với các public key trên dây.",
                   "Record a session, later steal both identity keys and try every ECDH combination with public keys seen on the wire."),
-                P("Khóa phiên chỉ đến từ bí mật TẠM (ECDHE + ML-KEM), bị hủy ngay sau bắt tay; danh tính chỉ dùng để ký.",
+                P("Khóa phiên chỉ đến từ bí mật tạm thời (ECDHE + ML-KEM), bị hủy ngay sau bắt tay; danh tính chỉ dùng để ký.",
                   "Session keys come only from EPHEMERAL secrets (ECDHE + ML-KEM), destroyed after the handshake; identities only sign."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
                 P($"{attempts} cách khôi phục khóa → {cracked} thành công.", $"{attempts} key-recovery attempts → {cracked} succeeded."), 0);
@@ -440,8 +439,8 @@ namespace networkApp.Security
             bool ok = listed <= 4;
             return new LabResult("sybil",
                 P("Lũ danh tính giả (Sybil) qua discovery", "Sybil flood via discovery"),
-                P($"Một máy tự sinh {fakes} cặp khóa và phát {fakes} gói discovery CÓ CHỮ KÝ HỢP LỆ để làm ngập danh sách thiết bị.",
-                  $"One host mints {fakes} key pairs and sends {fakes} VALIDLY SIGNED discovery packets to flood the device list."),
+                P($"Một máy tự sinh {fakes} cặp khóa và phát {fakes} gói discovery có chữ ký hợp lệ để làm ngập danh sách thiết bị.",
+                  $"One host mints {fakes} key pairs and sends {fakes} validly signed discovery packets to flood the device list."),
                 P("Chữ ký chỉ chứng minh sở hữu khóa, không chứng minh là máy thật: giới hạn 4 danh tính/IP, 256 tổng, 40 gói/giây/IP trước khi kiểm chữ ký.",
                   "A signature proves key possession, not a real host: cap 4 identities per IP, 256 total, 40 packets/s per IP before verification."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
@@ -470,12 +469,12 @@ namespace networkApp.Security
             bool ok = refused && admitted;
             return new LabResult("zerotrust",
                 P("Zero-trust: danh tính lạ (Lockdown)", "Zero trust: unknown identity (Lockdown)"),
-                P("Một máy có khóa hợp lệ nhưng CHƯA được xác minh cố kết nối khi Bob bật Lockdown.",
-                  "A host with a valid key that has NOT been verified tries to connect while Bob is in Lockdown."),
+                P("Một máy có khóa hợp lệ nhưng chưa được xác minh cố kết nối khi Bob bật Lockdown.",
+                  "A host with a valid key that has not been verified tries to connect while Bob is in Lockdown."),
                 P("Chỉ danh tính đã đối chiếu safety number mới được nhận (kiểm sau khi xác thực mật mã).",
                   "Only safety-number-verified identities are admitted (checked after cryptographic authentication)."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
-                P($"Chưa xác minh → {(refused ? "bị từ chối (Policy), 0 tin" : "LỌT")} · sau khi xác minh → {(admitted ? "được nhận" : "vẫn bị chặn")}.",
+                P($"Chưa xác minh → {(refused ? "bị từ chối (Policy), 0 tin" : "lọt qua")} · sau khi xác minh → {(admitted ? "được nhận" : "vẫn bị chặn")}.",
                   $"Unverified → {(refused ? "refused (Policy), 0 messages" : "ADMITTED")} · after verification → {(admitted ? "admitted" : "still blocked")}."), 0);
         }
 
@@ -505,7 +504,7 @@ namespace networkApp.Security
             return new LabResult("oversize",
                 P("DoS cạn RAM bằng khung khổng lồ", "Memory exhaustion via oversized frames"),
                 P("Header tuyên bố thân 2 GB / Hello 100 KB / record 50 MB / KEM trước Hello.", "Headers declaring a 2 GB body / 100 KB Hello / 50 MB record / KEM before Hello."),
-                P("Kiểm tra độ dài và thứ tự TRƯỚC khi cấp phát.", "Length and ordering validated BEFORE allocation."),
+                P("Kiểm tra độ dài và thứ tự trước khi cấp phát.", "Length and ordering are validated before allocation."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable, $"{string.Join(" · ", results)} · Δalloc ≈ {allocatedKb:N0} KB", 0);
         }
 

@@ -4,9 +4,10 @@
 //    dotnet run --project tests/HlcTests                 # protocol / transfer suite
 //    dotnet run --project tests/HlcTests -- resume       # only tests whose name contains "resume"
 //    dotnet run --project tests/HlcTests -- security     # Attack Lab + host audit + ARP + link test
+//    dotnet run --project tests/HlcTests -- bench        # performance baselines
 //
-//  Every node binds to 127.0.0.1 on an ephemeral port and uses a throw-away identity
-//  under %TEMP%, which is deleted at the end. Nothing is exposed to the network.
+//  Messaging nodes bind to 127.0.0.1 on ephemeral ports; the discovery test uses a random
+//  private UDP port. Identities are throw-away, created under %TEMP% and deleted at the end.
 // =============================================================================
 using System.IO;
 using System.Collections.Concurrent;
@@ -454,7 +455,7 @@ await Run("Hardening: bidi/format characters stripped from file and peer names; 
     Assert(TextGuard.SafeLabel("Bob​‮-PC\u0007", 64) == "Bob-PC", "label not sanitized");
     Assert(TextGuard.SafeLabel("Nguyễn Văn An", 64) == "Nguyễn Văn An", "legit Unicode damaged");
 
-    // Never create an RLO-named file on disk: antivirus rightly flags it (Trojan:Win32/Artoelo = RTLO trick).
+    // Never create an RLO-named file on disk: antivirus flags it (Trojan:Win32/Artoelo = RTLO trick).
     using var a = MakeNode("MWa"); using var b = MakeNode("MWb");
     a.Know(b); b.AutoAccept = true;
     string src = MakeFile("report.bin", 1 << 20);

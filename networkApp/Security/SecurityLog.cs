@@ -13,7 +13,7 @@ namespace networkApp.Security
         public string SeverityText => Knowledge.SeverityLabel(Severity);
     }
 
-    /// <summary>Central, thread-safe security event log. Principle: deduplicate persistent conditions, never drop new ones.</summary>
+    /// <summary>Central, thread-safe security event log. Persistent conditions are deduplicated; new ones are never dropped.</summary>
     public sealed class SecurityLog
     {
         private readonly List<SecurityEvent> _events = new();

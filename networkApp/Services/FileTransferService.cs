@@ -49,13 +49,13 @@ namespace networkApp
     ///   ── FileComplete {id, SHA-256} ─────────────▶   compare, then rename .part
     ///   ◀─ FileResult {id, OK | mismatch} ─────────
     ///
-    /// Principles: no data before consent; .part bound to the file version, not just the name;
+    /// No data moves before consent; .part is bound to the file version, not just the name;
     /// absolute offsets make writes idempotent; reconnection is transparent and never re-asks
     /// the user; the whole-file hash is computed while streaming (no second read).
     /// </summary>
     public sealed class FileTransferService : IDisposable
     {
-        // 128 KB saturates Gigabit with negligible per-record overhead, yet a chat record waits ≤ 1 chunk.
+        // 128 KB: header, type byte, GCM tag and chunk header add 46 B (0.04 %); chat waits behind at most one chunk.
         public const int ChunkSize = 128 * 1024;
         private const int ChunkHeader = 16 + 8;
         private static readonly TimeSpan OfferTimeout = TimeSpan.FromMinutes(3);
@@ -448,7 +448,7 @@ namespace networkApp
                     return;
                 }
 
-                // Re-hash the held prefix so the final comparison covers the WHOLE file.
+                // Re-hash the held prefix so the final comparison covers the whole file.
                 t.Hash?.Dispose();
                 t.Hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 if (offset > 0)

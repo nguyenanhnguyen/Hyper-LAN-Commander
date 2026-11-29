@@ -31,7 +31,6 @@ namespace networkApp
     /// <summary>
     /// Zero-configuration discovery and presence (mDNS/SSDP-inspired): Announce · Query · Reply · Bye.
     ///
-    /// Principles:
     ///  • Reach every NIC: per-interface directed broadcast + multicast + limited broadcast + loopback
     ///    (Windows sends 255.255.255.255 out of a single interface only).
     ///  • Authenticated: every packet is ECDSA-signed by the identity key; the key must hash to the

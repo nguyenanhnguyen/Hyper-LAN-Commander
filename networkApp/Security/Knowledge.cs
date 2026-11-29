@@ -18,7 +18,7 @@ namespace networkApp.Security
         {
             new(21, "FTP", Severity.High, "FTP truyền mật khẩu dạng rõ. Thay bằng SFTP/FTPS.", "FTP sends credentials in cleartext. Use SFTP/FTPS instead."),
             new(22, "SSH", Severity.Low, "SSH an toàn nếu tắt đăng nhập mật khẩu, dùng khóa.", "SSH is fine with key-only auth; disable password login."),
-            new(23, "Telnet", Severity.Critical, "Telnet không mã hóa — mục tiêu số 1 của botnet (Mirai). Tắt ngay.", "Telnet is unencrypted — botnet target #1 (Mirai). Disable it."),
+            new(23, "Telnet", Severity.Critical, "Telnet không mã hóa, là đường lây chính của botnet kiểu Mirai. Nên tắt.", "Telnet is unencrypted and the main infection vector of Mirai-type botnets. Disable it."),
             new(25, "SMTP", Severity.Medium, "Máy chủ mail trong LAN — kiểm tra open relay.", "Mail server on the LAN — check for open relay."),
             new(53, "DNS", Severity.Low, "DNS nội bộ — đảm bảo không phải open resolver.", "Internal DNS — make sure it is not an open resolver."),
             new(80, "HTTP", Severity.Medium, "Web không mã hóa (thường là trang quản trị router/camera) — mật khẩu đi dạng rõ.", "Unencrypted web (often router/camera admin) — passwords travel in clear."),
@@ -38,7 +38,7 @@ namespace networkApp.Security
             new(5432, "PostgreSQL", Severity.High, "CSDL lộ trong LAN.", "Database exposed on the LAN."),
             new(5900, "VNC", Severity.High, "VNC thường mã hóa yếu/mật khẩu 8 ký tự.", "VNC often has weak/8-char passwords and weak crypto."),
             new(5985, "WinRM", Severity.Medium, "Quản trị từ xa PowerShell (HTTP).", "PowerShell remoting over HTTP."),
-            new(6379, "Redis", Severity.Critical, "Redis mặc định KHÔNG mật khẩu — ai cũng đọc/ghi được, có thể chiếm máy.", "Redis has NO auth by default — anyone can read/write, even take over the host."),
+            new(6379, "Redis", Severity.Critical, "Redis mặc định không yêu cầu mật khẩu: ai kết nối được là đọc/ghi được dữ liệu, thường chiếm được cả máy.", "Redis has no authentication by default: anyone who can connect can read and write data, and can often take over the host."),
             new(7547, "TR-069", Severity.High, "Giao thức quản lý router từ nhà mạng — từng bị khai thác hàng loạt.", "ISP router management — historically mass-exploited."),
             new(8080, "HTTP-alt", Severity.Medium, "Web phụ/proxy không mã hóa.", "Auxiliary web/proxy without TLS."),
             new(8443, "HTTPS-alt", Severity.Info, "Web phụ có TLS.", "Auxiliary TLS web."),

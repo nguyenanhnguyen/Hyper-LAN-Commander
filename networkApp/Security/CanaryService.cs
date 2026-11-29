@@ -12,9 +12,9 @@ namespace networkApp.Security
 {
     /// <summary>
     /// Canary ports (Thinkst Canary / OpenCanary idea): decoy listeners on services attackers probe
-    /// first. No legitimate client ever connects, so every touch is a high-signal alert.
-    /// Principles: zero false positives by design; never serve data; skip ports already in use;
-    /// ignore this machine's own addresses (our LAN audit scans ourselves).
+    /// first. Legitimate clients have no reason to connect, so a connection is a strong signal.
+    /// Canaries never serve data, skip ports already in use, and ignore this machine's own
+    /// addresses (the LAN audit also scans this host).
     /// </summary>
     public sealed class CanaryService : IDisposable
     {

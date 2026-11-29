@@ -6,8 +6,8 @@ using System.Net;
 namespace networkApp
 {
     /// <summary>
-    /// Sliding-window rate limiter keyed by address. Principle: throttle before doing any
-    /// expensive work (signature verification, TPM signing). Idle keys are pruned, so memory
+    /// Sliding-window rate limiter keyed by address, checked before any expensive work
+    /// (signature verification, TPM signing). Idle keys are pruned, so memory
     /// stays bounded under address spoofing.
     /// </summary>
     internal sealed class RateLimiter

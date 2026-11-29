@@ -14,7 +14,7 @@ namespace networkApp.Security
     /// Detects: gateway MAC change (ARP spoofing), a foreign MAC claiming the gateway IP
     /// (arpspoof/Bettercap signature), proxy ARP (client isolation), IP ownership changes,
     /// new devices, gateway/DNS changes (rogue DHCP, DNS hijack).
-    /// Principle: baseline first, then alert on deviation — never on a single snapshot.
+    /// Alerts compare against a baseline, never a single snapshot.
     /// </summary>
     public sealed class ThreatMonitor : IDisposable
     {
@@ -75,7 +75,7 @@ namespace networkApp.Security
                 if (_gatewayMac.TryGetValue(ip, out var oldMac) && !oldMac.Equals(entry.Mac, StringComparison.OrdinalIgnoreCase))
                 {
                     _log.Add(Severity.Critical, SecurityCategory.Arp,
-                        Localization.Pick("MAC của gateway THAY ĐỔI — nghi ARP spoofing", "Gateway MAC CHANGED — possible ARP spoofing"),
+                        Localization.Pick("MAC của gateway thay đổi: nghi ARP spoofing", "Gateway MAC changed: possible ARP spoofing"),
                         Localization.Pick(
                             $"Router {ip}: {oldMac} → {entry.Mac}. Nếu không vừa thay router, có thể ai đó đang chặn giữa bạn và Internet (MITM). Kiểm tra bằng `arp -a`, ngắt mạng nếu nghi ngờ.",
                             $"Router {ip}: {oldMac} → {entry.Mac}. Unless the router was replaced, someone may be intercepting your traffic (MITM). Verify with `arp -a`; disconnect if in doubt."),
@@ -87,7 +87,7 @@ namespace networkApp.Security
             GatewayInfo = string.Join(", ", gwInfo);
 
             // ----- 2. One MAC answering for the gateway and other IPs -----
-            // Proxy ARP (client isolation) keeps the BASELINE gateway MAC; poisoning shows a DIFFERENT one.
+            // Proxy ARP (client isolation) keeps the baseline gateway MAC; poisoning shows a different one.
             foreach (var g in table.GroupBy(e => e.Mac, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
             {
                 var ips = g.Select(e => e.Address).ToList();
@@ -108,8 +108,8 @@ namespace networkApp.Security
                     _log.Add(Severity.High, SecurityCategory.Arp,
                         Localization.Pick("Một MAC lạ nhận cả IP gateway lẫn IP khác — nghi ARP poisoning", "A foreign MAC claims the gateway IP and other IPs — suspected ARP poisoning"),
                         Localization.Pick(
-                            $"{g.Key} ↔ {gwIp} (gateway), {others}. MAC này KHÁC MAC gateway ban đầu ({first ?? "?"}) — đúng chữ ký của arpspoof/Bettercap.",
-                            $"{g.Key} ↔ {gwIp} (gateway), {others}. This MAC DIFFERS from the original gateway MAC ({first ?? "?"}) — the signature of arpspoof/Bettercap."),
+                            $"{g.Key} ↔ {gwIp} (gateway), {others}. MAC này khác MAC gateway ban đầu ({first ?? "?"}) — đúng chữ ký của arpspoof/Bettercap.",
+                            $"{g.Key} ↔ {gwIp} (gateway), {others}. This MAC differs from the original gateway MAC ({first ?? "?"}) — the signature of arpspoof/Bettercap."),
                         dedupeKey: $"multi:{g.Key}");
             }
 

@@ -30,8 +30,8 @@ namespace networkApp
     ///          k_i2r, k_r2i = HKDF-SHA256(salt = th, ikm, info = suite)
     ///   I ↔ R  Sealed{Auth: ECDSA(th ‖ role)}
     ///
-    /// Principles: ephemeral secrets only (forward secrecy); hybrid = secure if EITHER
-    /// primitive holds; everything negotiated is inside the signed transcript (no downgrade).
+    /// Only ephemeral secrets feed the keys (forward secrecy). The hybrid secret stays secret as long as
+    /// either primitive is unbroken. Everything negotiated is in the signed transcript, so a downgrade fails authentication.
     /// </summary>
     internal static class Handshake
     {
@@ -119,7 +119,7 @@ namespace networkApp
 
     /// <summary>
     /// One direction of a session: AES-256-GCM, implicit 64-bit counter nonce, key ratchet.
-    /// Principles: nonce never repeats; replay/reorder/drop break the counter and fail;
+    /// The nonce never repeats; a replayed, reordered or dropped record breaks the counter and fails;
     /// <see cref="Ratchet"/> is one-way (TLS 1.3 KeyUpdate) so past traffic survives a key leak.
     /// Not thread-safe: Tx belongs to the writer loop, Rx to the reader loop.
     /// </summary>

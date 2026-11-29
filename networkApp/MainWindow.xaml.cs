@@ -18,7 +18,7 @@ namespace networkApp
 {
     /// <summary>
     /// Thin orchestration layer: services raise events on background threads; the UI marshals with
-    /// BeginInvoke. Principle: never block a network thread on the UI.
+    /// BeginInvoke, so a network thread never waits on the UI.
     /// </summary>
     public partial class MainWindow : Window
     {
@@ -218,7 +218,7 @@ namespace networkApp
 
                 var (sev, title) = reason switch
                 {
-                    CloseReason.IdentityMismatch => (Severity.High, Localization.Pick("Địa chỉ của peer trả lời bằng danh tính KHÁC — nghi mạo danh", "Peer address answered with a DIFFERENT identity — possible impersonation")),
+                    CloseReason.IdentityMismatch => (Severity.High, Localization.Pick("Địa chỉ của peer trả lời bằng một danh tính khác: nghi mạo danh", "Peer address answered with a different identity: possible impersonation")),
                     CloseReason.AuthFailed => (Severity.High, Localization.Pick("Bắt tay thất bại xác thực — nghi MITM", "Handshake authentication failed — possible MITM")),
                     CloseReason.Tampered => (Severity.High, Localization.Pick("Gói bị sửa trong lúc bắt tay", "Record modified during handshake")),
                     CloseReason.Policy => (Severity.Medium, Localization.Pick("Kết nối bị chặn bởi chính sách bảo mật", "Connection blocked by security policy")),

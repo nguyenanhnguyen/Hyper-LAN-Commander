@@ -8,8 +8,8 @@ namespace networkApp
 {
     /// <summary>
     /// Persistent TOFU store (SSH known_hosts / Signal model) in known_peers.json.
-    /// Principles: remember first contact; warn when a known name presents a new key;
-    /// "verified" only via safety-number comparison; never key trust on IP (DHCP churn ≠ attack).
+    /// Remembers first contact, warns when a known name presents a new key, marks "verified" only
+    /// after a safety-number comparison, and never ties trust to an IP (DHCP reassignment is not an attack).
     /// </summary>
     public sealed class TrustStore
     {

@@ -39,7 +39,7 @@ namespace networkApp.Security
     ///   2. OS ARP table — authoritative layer-2 inventory (IP, MAC, vendor);
     ///   3. TCP connect scan of commonly abused ports + service probes
     ///      (banner, HTTP Basic-over-cleartext, TLS certificate/protocol, SMBv1, Redis auth, Hyper-LAN Hello).
-    /// Principles: private/link-local only, /24 by default (max /22), no credential guessing, no exploit payloads.
+    /// Scope: private and link-local ranges, /24 by default (max /22); no credential guessing, no exploit payloads.
     /// </summary>
     public sealed class LanScanner
     {
@@ -240,7 +240,7 @@ namespace networkApp.Security
                         banner = await ReadBannerAsync(stream, ServerSpeaksFirst.Contains(p.Port) ? 900 : 250).ConfigureAwait(false);
                         if (banner.StartsWith("SSH-1.", StringComparison.Ordinal))
                         {
-                            issues.Add(P("SSH phiên bản 1 — đã bị phá, phải nâng cấp", "SSH protocol 1 — broken, upgrade now"));
+                            issues.Add(P("SSH phiên bản 1 đã bị phá về mật mã; cần nâng cấp server", "SSH protocol 1 is cryptographically broken; upgrade the server"));
                             risk = Severity.Critical;
                         }
                         break;
@@ -330,7 +330,7 @@ namespace networkApp.Security
             if (cert is null) return $"{proto} · {cipher}";
 
             if (cert.NotAfter < DateTime.Now)
-                issues.Add(P($"Chứng chỉ ĐÃ HẾT HẠN từ {cert.NotAfter:yyyy-MM-dd}", $"Certificate EXPIRED on {cert.NotAfter:yyyy-MM-dd}"));
+                issues.Add(P($"Chứng chỉ đã hết hạn từ {cert.NotAfter:yyyy-MM-dd}", $"Certificate expired on {cert.NotAfter:yyyy-MM-dd}"));
             else if (cert.NotAfter < DateTime.Now.AddDays(30))
                 issues.Add(P($"Chứng chỉ sắp hết hạn ({cert.NotAfter:yyyy-MM-dd})", $"Certificate expires soon ({cert.NotAfter:yyyy-MM-dd})"));
             if (cert.Subject == cert.Issuer)
@@ -371,8 +371,8 @@ namespace networkApp.Security
             try { n = await s.ReadAsync(buf, cts.Token).ConfigureAwait(false); } catch { }
             if (n >= 8 && buf[4] == 0xFF && buf[5] == 'S' && buf[6] == 'M' && buf[7] == 'B')
             {
-                issues.Add(P("SMBv1 ĐANG BẬT — lớp lỗ hổng EternalBlue/WannaCry (MS17-010). Gỡ SMB 1.0 ngay.",
-                             "SMBv1 ENABLED — EternalBlue/WannaCry class (MS17-010). Remove SMB 1.0 now."));
+                issues.Add(P("SMBv1 đang bật: lớp lỗ hổng EternalBlue/WannaCry (MS17-010). Gỡ SMB 1.0.",
+                             "SMBv1 enabled: EternalBlue/WannaCry class (MS17-010). Remove SMB 1.0."));
                 return "SMBv1 dialect accepted";
             }
             return "SMBv1 refused (SMB2/3 only)";
@@ -383,7 +383,7 @@ namespace networkApp.Security
             await s.WriteAsync("PING\r\n"u8.ToArray()).ConfigureAwait(false);
             string reply = await ReadBannerAsync(s, 1000).ConfigureAwait(false);
             if (reply.StartsWith("+PONG", StringComparison.Ordinal))
-                issues.Add(P("Redis trả lời KHÔNG cần mật khẩu — đọc/ghi toàn bộ dữ liệu được", "Redis answers WITHOUT a password — full read/write access"));
+                issues.Add(P("Redis trả lời mà không cần mật khẩu: đọc/ghi được toàn bộ dữ liệu", "Redis answers without a password: full read/write access"));
             return reply;
         }
 

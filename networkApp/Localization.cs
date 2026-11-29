@@ -6,8 +6,8 @@ using System.Windows;
 namespace networkApp
 {
     /// <summary>
-    /// Runtime EN/VI localization. Principle: one source of strings; XAML binds via DynamicResource,
-    /// code uses T(key) / Pick(vi, en). The choice persists in %AppData%\HyperLAN\lang.cfg.
+    /// Runtime EN/VI localization. All strings live here; XAML binds through DynamicResource and
+    /// code calls T(key) or Pick(vi, en). The choice persists in %AppData%\HyperLAN\lang.cfg.
     /// </summary>
     public static class Localization
     {
@@ -37,8 +37,8 @@ namespace networkApp
                                    "Connect manually when discovery is blocked (e.g. corporate network, different subnet)."),
             ["L_OpenDownloads"] = ("Mở thư mục nhận file", "Open received files folder"),
             ["L_InterfacesTip"] = ("Các card mạng đang phát discovery:", "Network interfaces used for discovery:"),
-            ["L_FpTooltip"] = ("Danh tính mật mã của máy này — không thể giả mạo. Đọc cho bạn bè để họ đối chiếu.",
-                               "This machine's cryptographic identity — cannot be forged. Read it aloud so peers can verify."),
+            ["L_FpTooltip"] = ("Dạng rút gọn của khóa danh tính máy này. Đọc cho bên kia để đối chiếu.",
+                               "Short form of this machine's identity key. Read it aloud so the other side can compare."),
             ["L_StSecure"] = ("Phiên mã hóa", "Secure session"),
             ["L_StOnline"] = ("Online", "Online"),
             ["L_StOffline"] = ("Offline", "Offline"),
@@ -49,8 +49,8 @@ namespace networkApp
 
             // ---- Chat ----
             ["L_ChatEmptyTitle"] = ("Chọn một thiết bị để bắt đầu", "Pick a device to get started"),
-            ["L_ChatEmptyBody"] = ("Tin nhắn và file được mã hóa đầu-cuối bằng AES-256-GCM.\nKhóa phiên dẫn xuất từ ECDH tạm thời — không bao giờ đi qua mạng.",
-                                   "Messages and files are end-to-end encrypted with AES-256-GCM.\nSession keys come from ephemeral ECDH — they never cross the network."),
+            ["L_ChatEmptyBody"] = ("Tin nhắn và file được mã hóa đầu-cuối bằng AES-256-GCM.\nKhóa phiên được dẫn xuất ở hai đầu từ trao đổi khóa tạm thời và không được gửi qua mạng.",
+                                   "Messages and files are end-to-end encrypted with AES-256-GCM.\nSession keys are derived on both ends from an ephemeral key exchange and are never sent over the network."),
             ["L_Feat1"] = ("🔍  Tự phát hiện máy trong LAN (broadcast + multicast trên mọi card mạng)",
                            "🔍  Zero-config discovery (broadcast + multicast on every interface)"),
             ["L_Feat2"] = ("🔐  Hybrid hậu lượng tử ECDHE + ML-KEM-768, AES-256-GCM, khóa danh tính trong TPM",
@@ -71,9 +71,9 @@ namespace networkApp
             ["L_OfflineSub"] = ("Offline — tin nhắn sẽ được gửi khi kết nối lại được",
                                 "Offline — will try to reach it when you send"),
             ["L_SafetyBtn"] = ("Safety number", "Safety number"),
-            ["L_SafetyTitle"] = ("Xác minh danh tính (chống kẻ đứng giữa)", "Verify identity (defeats man-in-the-middle)"),
-            ["L_SafetyBody"] = ("So dãy số này với màn hình của bên kia (gặp mặt hoặc gọi điện). Hai bên giống hệt nhau = không có ai chen giữa.",
-                                "Compare these digits with the other screen (in person or by phone). Identical on both sides = nobody is in the middle."),
+            ["L_SafetyTitle"] = ("Xác minh danh tính (phát hiện kẻ đứng giữa)", "Verify identity (detects a man-in-the-middle)"),
+            ["L_SafetyBody"] = ("So dãy số này với màn hình của bên kia (gặp mặt hoặc gọi điện). Nếu hai bên giống hệt nhau thì không có ai chen giữa.",
+                                "Compare these digits with the other screen (in person or by phone). If both match, nobody is in the middle."),
             ["L_SafetyNone"] = ("Cần kết nối với peer ít nhất một lần để có safety number.",
                                 "Connect to this peer at least once to get a safety number."),
             ["L_MarkVerified"] = ("Đánh dấu đã xác minh", "Mark as verified"),
@@ -146,8 +146,8 @@ namespace networkApp
 
             // ---- Security Center ----
             ["S_Title"] = ("Trung tâm An ninh Mạng", "Network Security Center"),
-            ["S_Subtitle"] = ("Kiểm định LAN · giám sát tấn công · soi giao thức · tự tấn công chứng minh",
-                              "LAN audit · threat monitoring · protocol inspection · self-attack proofs"),
+            ["S_Subtitle"] = ("Kiểm định LAN · giám sát tấn công · soi giao thức · Attack Lab",
+                              "LAN audit · threat monitoring · protocol inspection · Attack Lab"),
             ["S_Export"] = ("Xuất báo cáo HTML", "Export HTML report"),
             ["S_TabOverview"] = ("Tổng quan", "Overview"),
             ["S_TabLan"] = ("Kiểm định LAN", "LAN Audit"),
@@ -180,8 +180,8 @@ namespace networkApp
             ["S_Listeners"] = ("Cổng đang lắng nghe", "Listening sockets"),
             ["S_OnlyExposed"] = ("Chỉ hiện cổng lộ ra mạng", "Exposed only"),
 
-            ["S_InspIntro"] = ("Mọi record HLC3 vào/ra máy này theo thời gian thực. Bật \"Góc nhìn kẻ nghe lén\" để thấy đúng những gì Wireshark thấy.",
-                               "Every HLC3 record entering/leaving this machine, live. Toggle \"Eavesdropper view\" to see exactly what Wireshark sees."),
+            ["S_InspIntro"] = ("Mọi record HLC3 vào/ra máy này theo thời gian thực. Bật \"Góc nhìn kẻ nghe lén\" để chỉ hiện những gì thấy được trên đường truyền.",
+                               "Every HLC3 record entering/leaving this machine, live. Toggle \"Eavesdropper view\" to show only what is visible on the wire."),
             ["S_Capture"] = ("Ghi", "Capture"),
             ["S_Eavesdrop"] = ("Góc nhìn kẻ nghe lén", "Eavesdropper view"),
             ["S_Clear"] = ("Xóa", "Clear"),
@@ -189,7 +189,7 @@ namespace networkApp
                               "Send a message or file to a peer to watch the hybrid ECDHE + ML-KEM handshake, ECDSA signature and AES-GCM records."),
 
             ["S_LabIntro"] = ("Tự tấn công chính giao thức của app bằng proxy MITM trên 127.0.0.1 — 19 kịch bản, mỗi kịch bản có bằng chứng đo được (kèm nhóm đối chứng khi cần). Chạy cô lập, không ảnh hưởng phiên thật.",
-                              "Attack the app's own protocol through a MITM proxy on 127.0.0.1 — 19 scenarios, each with measured evidence (with control runs where meaningful). Fully isolated from real sessions."),
+                              "Attack the app's own protocol through a MITM proxy on 127.0.0.1 — 19 scenarios, each with measured evidence (with control runs where meaningful). Real sessions are not affected."),
 
             ["S_Posture"] = ("CẤU HÌNH MẬT MÃ", "CRYPTOGRAPHIC POSTURE"),
             ["S_Policies"] = ("CHÍNH SÁCH", "POLICIES"),
@@ -211,16 +211,16 @@ namespace networkApp
             ["S_NoPeers"] = ("(chưa có phiên nào đang mở)", "(no active sessions)"),
 
             // ---- Identity warnings ----
-            ["L_KeyChangedChat"] = ("⚠ CẢNH BÁO: tên máy \"{0}\" trước đây thuộc danh tính {1}, nay là {2}!",
-                                    "⚠ WARNING: the name \"{0}\" used to belong to identity {1}, now it is {2}!"),
+            ["L_KeyChangedChat"] = ("⚠ Cảnh báo: tên máy \"{0}\" trước đây thuộc danh tính {1}, nay là {2}.",
+                                    "⚠ Warning: the name \"{0}\" belonged to identity {1}; it now presents {2}."),
             ["L_KeyChangedTitle"] = ("Cảnh báo an ninh", "Security warning"),
-            ["L_KeyChangedBody"] = ("Danh tính mật mã của \"{0}\" đã THAY ĐỔI!\n\nTrước: {1}{3}\nNay:   {2}\n\n" +
-                                    "Có thể máy đó cài lại app... hoặc một máy KHÁC đang mạo danh.\n" +
+            ["L_KeyChangedBody"] = ("Danh tính mật mã của \"{0}\" đã thay đổi.\n\nTrước: {1}{3}\nNay:   {2}\n\n" +
+                                    "Có thể máy đó đã cài lại app, hoặc một máy khác đang mạo danh.\n" +
                                     "Hãy so safety number với người bên kia trước khi gửi thông tin nhạy cảm.",
-                                    "The cryptographic identity of \"{0}\" has CHANGED!\n\nWas: {1}{3}\nNow: {2}\n\n" +
-                                    "That machine may have reinstalled the app... or a DIFFERENT machine is impersonating it.\n" +
+                                    "The cryptographic identity of \"{0}\" has changed.\n\nWas: {1}{3}\nNow: {2}\n\n" +
+                                    "The app may have been reinstalled on that machine, or another machine is impersonating it.\n" +
                                     "Compare safety numbers with the other person before sending anything sensitive."),
-            ["L_WasVerified"] = ("  (đã từng được XÁC MINH!)", "  (was VERIFIED!)"),
+            ["L_WasVerified"] = ("  (đã được xác minh trước đó)", "  (previously verified)"),
             ["L_NewIdentity"] = ("Lần đầu gặp danh tính này — hãy so safety number nếu cần chắc chắn",
                                  "First time seeing this identity — compare safety numbers to be sure"),
         };

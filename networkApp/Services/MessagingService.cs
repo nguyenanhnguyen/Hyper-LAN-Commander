@@ -63,7 +63,6 @@ namespace networkApp
     /// <summary>
     /// Identity-keyed, end-to-end encrypted TCP transport.
     ///
-    /// Principles:
     ///  • Peers are addressed by key fingerprint; addresses are hints (endpoint book + Happy Eyeballs, RFC 8305).
     ///  • One writer per connection, two priority queues: control traffic overtakes bulk (HTTP/2-style).
     ///  • Bounded bulk queue = end-to-end backpressure; handlers are awaited by the reader.

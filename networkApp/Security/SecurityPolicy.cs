@@ -5,8 +5,8 @@ using System.Text.Json;
 namespace networkApp.Security
 {
     /// <summary>
-    /// Persisted security policy. Principle: secure defaults, explicit opt-in for anything
-    /// that changes reachability (lockdown) or opens sockets (canaries).
+    /// Persisted security policy. Anything that changes reachability (lockdown) or opens
+    /// sockets (canaries) is opt-in.
     /// </summary>
     public sealed class SecurityPolicy
     {
