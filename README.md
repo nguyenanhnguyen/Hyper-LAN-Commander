@@ -112,6 +112,7 @@ dotnet run
 ```bash
 dotnet run --project tests/HlcTests              # 26 integration tests (real sockets, real crypto)
 dotnet run --project tests/HlcTests -- security  # Attack Lab, host audit, ARP, LAN probe, link test
+dotnet run --project tests/HlcTests -- bench     # handshake latency, transfer MB/s (SHA-256 checked), scan and audit time
 ```
 
 ## Project structure
