@@ -4,6 +4,8 @@ Encrypted peer-to-peer messaging and file transfer for a local network, with a S
 
 Windows 10/11 · .NET 8 · WPF. Cryptography comes from the OS only (CNG, TPM 2.0, DPAPI); there are no third-party crypto or networking libraries.
 
+![Chat with an incoming 1.5 GB transfer, privacy mode on](assets/screenshots/chat.png)
+
 ## Overview
 
 - **Hybrid post-quantum key exchange.** ECDHE-P256 combined with ML-KEM-768 (FIPS 203), the same construction as `SecP256r1MLKEM768` in TLS. The session key stays secret as long as either primitive is unbroken.
@@ -11,7 +13,8 @@ Windows 10/11 · .NET 8 · WPF. Cryptography comes from the OS only (CNG, TPM 2.
 - **Record layer modelled on TLS 1.3.** AES-256-GCM with counter nonces and one key per direction, a key ratchet every 64 MB or 10 minutes, and the content type hidden inside padded records.
 - **Signed discovery.** LAN announcements are signed by the identity key, time-bounded and replay-checked.
 - **Lockdown mode.** When enabled, only identities whose safety number was compared are accepted.
-- **Tests.** 25 integration tests over real sockets and real cryptography, and 19 Attack Lab scenarios. All pass.
+- **Privacy mode.** One click masks IP and MAC addresses, identity fingerprints, safety numbers and Wi-Fi or host names everywhere in the window and in exported reports, so screenshots and screen shares are safe to post.
+- **Tests.** 26 integration tests over real sockets and real cryptography, and 19 Attack Lab scenarios. All pass.
 
 ## Protocol (HLC3)
 
@@ -63,6 +66,24 @@ I ↔ R  Sealed{Auth = ECDSA(th ‖ role)}   key confirmation and mutual authent
 
 The LAN audit only scans private and link-local ranges (/24 by default, /22 at most), requires an explicit authorization checkbox, and does not guess credentials or send exploit payloads.
 
+| Overview | Attack Lab |
+|---|---|
+| ![Security Center overview](assets/screenshots/security-overview.png) | ![Attack Lab results](assets/screenshots/attack-lab.png) |
+| **Protocol Inspector** | **LAN Audit** |
+| ![Protocol Inspector showing the hybrid handshake](assets/screenshots/protocol-inspector.png) | ![LAN audit of a host-only network](assets/screenshots/lan-audit.png) |
+
+## Privacy mode and settings
+
+The eye button in the sidebar switches privacy mode on and off; the gear button opens Settings.
+
+- Masking happens only where text is displayed or exported. Stored data is unchanged, so copying an ID, connecting and verifying still use the real values.
+- IP addresses (with their port), MAC addresses and fingerprints are replaced by aliases such as `IP-7C1E`, `MAC-91AB` and `ID-4F2A`. An alias is an HMAC-SHA256 of the value under a key generated when the app starts: it contains nothing of the real value, stays the same within a session so rows remain distinguishable, and changes on the next start so screenshots cannot be linked. Only the wildcard `0.0.0.0` is shown as is.
+- Safety numbers and session IDs are hidden entirely; Wi-Fi, network and host names are replaced without keeping their first letter or length.
+- Each category can be switched off separately: IP addresses, MAC addresses, identifiers, Wi-Fi/network/host names, and device names (off by default, because Windows computer names often contain the owner's name).
+- Settings also hold the language (English or Vietnamese), whether privacy mode starts on, whether exported reports are masked, and taskbar notifications. They are saved to `%AppData%\HyperLAN\settings.json`.
+
+![Settings with privacy options](assets/screenshots/settings-privacy.png)
+
 ## Attack Lab results
 
 `dotnet run --project tests/HlcTests -- security` runs all 19 scenarios in about 22 s. Every scenario is blocked.
@@ -81,8 +102,8 @@ The LAN audit only scans private and link-local ranges (/24 by default, /22 at m
 | Discovery spoofing and replay | Signed, fresh, monotonic packets | 6 of 6 forged packets dropped |
 | Sybil flood (200 validly signed fake peers) | 4 identities per IP, 256 total; per-IP rate limit before signature check | 4 of 200 listed |
 | Unknown identity under Lockdown | Allowlist checked after authentication | Refused; accepted once verified |
-| Oversized frames (headers claiming up to 2 GB) | Length checked before allocation | Closed within 1 ms; about 76 KB allocated in total |
-| Connection flood and slowloris | Per-IP cap, 6 s handshake deadline | 24 of 40 refused at once; a legitimate client connects in under 10 ms |
+| Oversized frames (headers claiming up to 2 GB) | Length checked before allocation | Closed within 1 ms; 76–250 KB allocated in total across runs |
+| Connection flood and slowloris | Per-IP cap, 6 s handshake deadline | 24 of 40 refused at once; a legitimate client still connects (9–26 ms across runs) |
 | Fuzzing (48 malformed streams) | Parser closes only the offending connection | 48 of 48 closed; service stays up |
 
 ## Performance
@@ -114,7 +135,7 @@ dotnet run
 - Optional environment variables: `HLC_PROFILE`, `HLC_PORT`, `HLC_NAME`, `HLC_NO_TPM=1`.
 
 ```bash
-dotnet run --project tests/HlcTests              # 25 integration tests
+dotnet run --project tests/HlcTests              # 26 integration tests
 dotnet run --project tests/HlcTests -- security  # Attack Lab, host audit, ARP, LAN probe, link test
 dotnet run --project tests/HlcTests -- bench     # performance measurements
 ```
@@ -129,9 +150,10 @@ networkApp/
 ├── Services/     Messaging · Discovery · FileTransfer · Crypto (TPM/DPAPI identity) · TrustStore · AppProfile
 ├── Security/     SecurityLab · LanScanner · ThreatMonitor · CanaryService · HostAudit · NetTools
 │                 SecurityPolicy · SecurityLog · ReportExporter · Knowledge · NetNative (iphlpapi)
-├── UI/           SecurityCenterView · view models
+├── UI/           SecurityCenterView · SettingsView · Privacy (display masking) · view models
 └── MainWindow    chat, transfers, wiring between services and UI
 tests/HlcTests/   integration tests, security suite, benchmarks
+assets/           README screenshots (taken with privacy mode on)
 ```
 
 ## Limitations

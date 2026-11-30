@@ -308,10 +308,10 @@ namespace networkApp.Security
                 P("Ghi lại phiên hôm nay; giả lập máy tính lượng tử tương lai bằng cách trao cho kẻ tấn công bí mật ECDH thật, rồi giải mã.",
                   "Record today's session; simulate a future quantum computer by handing the attacker the real ECDH secret, then decrypt."),
                 P("Trao đổi khóa hybrid ECDHE-P256 + ML-KEM-768 (FIPS 203): an toàn nếu ít nhất một trong hai còn đứng vững.",
-                  "Hybrid ECDHE-P256 + ML-KEM-768 (FIPS 203): secure while EITHER primitive holds."),
+                  "Hybrid ECDHE-P256 + ML-KEM-768 (FIPS 203): secure as long as either primitive is unbroken."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
                 P($"Đối chứng — phiên chỉ ECDH: {(classical ? "bị giải mã" : "không giải mã được")} · phiên hybrid ML-KEM: {(hybrid ? "bị giải mã" : "0 byte khôi phục được")}.",
-                  $"Control — ECDH-only session: {(classical ? "DECRYPTED" : "not decrypted")} · hybrid ML-KEM session: {(hybrid ? "DECRYPTED" : "0 bytes recovered")}."), 0);
+                  $"Control — ECDH-only session: {(classical ? "decrypted" : "not decrypted")} · hybrid ML-KEM session: {(hybrid ? "decrypted" : "0 bytes recovered")}."), 0);
         }
 
         private static async Task<bool> QuantumAttackAsync(string dir, bool allowPq, CancellationToken ct)
@@ -366,7 +366,7 @@ namespace networkApp.Security
                 P("Ghi phiên, sau đó lấy cắp khóa danh tính của Alice và Bob, thử mọi tổ hợp ECDH với các public key trên dây.",
                   "Record a session, later steal both identity keys and try every ECDH combination with public keys seen on the wire."),
                 P("Khóa phiên chỉ đến từ bí mật tạm thời (ECDHE + ML-KEM), bị hủy ngay sau bắt tay; danh tính chỉ dùng để ký.",
-                  "Session keys come only from EPHEMERAL secrets (ECDHE + ML-KEM), destroyed after the handshake; identities only sign."),
+                  "Session keys come only from ephemeral secrets (ECDHE + ML-KEM), destroyed after the handshake; identities only sign."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
                 P($"{attempts} cách khôi phục khóa → {cracked} thành công.", $"{attempts} key-recovery attempts → {cracked} succeeded."), 0);
         }
@@ -539,7 +539,7 @@ namespace networkApp.Security
             return new LabResult("flood",
                 P("Connection flood + Slowloris", "Connection flood + Slowloris"),
                 P("Một máy mở 40 kết nối TCP rồi im lặng để khóa người dùng thật.", "One host opens 40 TCP connections and stays silent to lock out real users."),
-                P("≤ 16 kết nối chưa xác thực mỗi IP, 64 tổng, hạn chót bắt tay 6 s.", "≤ 16 unauthenticated connections per IP, 64 total, 6 s handshake deadline."),
+                P("≤ 16 kết nối chưa xác thực mỗi IP, 32 tổng, hạn chót bắt tay 6 s.", "≤ 16 unauthenticated connections per IP, 32 in total, 6 s handshake deadline."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
                 P($"{refusedNow}/40 bị từ chối ngay · Alice vẫn vào được sau {legitMs} ms · {dropped.Count(x => x)}/40 socket im lặng bị đá sau {dropMs / 1000.0:0.0} s.",
                   $"{refusedNow}/40 refused immediately · Alice connected in {legitMs} ms · {dropped.Count(x => x)}/40 idle sockets dropped after {dropMs / 1000.0:0.0} s."), 0);
@@ -585,7 +585,7 @@ namespace networkApp.Security
                 P($"{cases} kết nối gửi byte ngẫu nhiên, Hello JSON hỏng, độ dài sai.", $"{cases} connections sending random bytes, broken Hello JSON, inconsistent lengths."),
                 P("Parser phòng thủ: lỗi nào cũng chỉ đóng đúng kết nối đó.", "Defensive parser: any error closes only that connection."),
                 ok ? LabOutcome.Blocked : LabOutcome.Vulnerable,
-                P($"{closed}/{cases} bị đóng an toàn · dịch vụ vẫn khỏe: {(healthy ? "CÓ" : "KHÔNG")}.", $"{closed}/{cases} closed safely · service healthy: {(healthy ? "YES" : "NO")}."), 0);
+                P($"{closed}/{cases} bị đóng an toàn · dịch vụ {(healthy ? "vẫn hoạt động" : "đã ngừng")}.", $"{closed}/{cases} closed safely · service {(healthy ? "still running" : "stopped")}."), 0);
         }
 
         // =====================================================================

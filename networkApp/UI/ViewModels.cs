@@ -54,6 +54,7 @@ namespace networkApp
         {
             Fingerprint = fingerprint;
             _name = name;
+            Privacy.RegisterDeviceName(name);
         }
 
         public string Fingerprint { get; }
@@ -63,7 +64,13 @@ namespace networkApp
         public string Name
         {
             get => _name;
-            set { if (Set(ref _name, value)) { OnPropertyChanged(nameof(Initials)); OnPropertyChanged(nameof(SortKey)); } }
+            set
+            {
+                if (!Set(ref _name, value)) return;
+                Privacy.RegisterDeviceName(value);
+                OnPropertyChanged(nameof(Initials));
+                OnPropertyChanged(nameof(SortKey));
+            }
         }
 
         public string Initials
@@ -139,7 +146,8 @@ namespace networkApp
         public string? Suite { get; set; }
         public DateTime? LastSeen { get; set; }
 
-        public void RefreshTexts() => OnPropertyChanged(nameof(StatusText));
+        /// <summary>Re-evaluates every binding (language or privacy mode changed).</summary>
+        public void RefreshTexts() => OnAllChanged();
     }
 
     // ======================================================================

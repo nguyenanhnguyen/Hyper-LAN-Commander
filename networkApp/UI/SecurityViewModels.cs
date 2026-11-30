@@ -194,6 +194,6 @@ namespace networkApp
     {
         public required string Fingerprint { get; init; }
         public required string Name { get; init; }
-        public override string ToString() => $"{Name}  ({Fingerprint[..9]})";
+        public override string ToString() => Privacy.Mask($"{Privacy.Name(Name)}  ({Fingerprint[..9]})");
     }
 }

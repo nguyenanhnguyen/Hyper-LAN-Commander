@@ -158,6 +158,21 @@ namespace networkApp
             if (_lastAudit is not null) ShowAudit(_lastAudit);
         }
 
+        /// <summary>Privacy mode or its categories changed: re-render everything that shows addresses or names.</summary>
+        public void RefreshPrivacy()
+        {
+            RefreshTexts();
+            lstEvents.Items.Refresh();
+            lstHosts.Items.Refresh();
+            lstFindings.Items.Refresh();
+            lstTrace.Items.Refresh();
+            lstLab.Items.Refresh();
+            cmbIface.Items.Refresh();
+            txtLanStatus.Text = Privacy.Mask(_lanStatusRaw);
+            txtConsole.Text = Privacy.Mask(_consoleRaw.ToString());
+            txtConsole.ScrollToEnd();
+        }
+
         private void OnEvent(SecurityEvent ev)
         {
             _events.Insert(0, ev);
@@ -204,8 +219,8 @@ namespace networkApp
             int arpAlerts = _events.Count(e => e.Category == SecurityCategory.Arp && e.Severity >= Severity.High);
             ovMon.Text = arpAlerts == 0 ? "OK" : $"⚠ {arpAlerts}";
             ovMon.Foreground = arpAlerts == 0 ? (System.Windows.Media.Brush)FindResource("SuccessText") : (System.Windows.Media.Brush)FindResource("DangerText");
-            ovMonSub.Text = Localization.Pick($"{m.DeviceCount} thiết bị · {m.ScanCount} lần quét · GW {m.GatewayInfo}",
-                                              $"{m.DeviceCount} devices · {m.ScanCount} sweeps · GW {m.GatewayInfo}");
+            ovMonSub.Text = Privacy.Mask(Localization.Pick($"{m.DeviceCount} thiết bị · {m.ScanCount} lần quét · GW {m.GatewayInfo}",
+                                                           $"{m.DeviceCount} device(s) · {m.ScanCount} sweeps · GW {m.GatewayInfo}"));
 
             if (_lab.Count > 0)
             {
@@ -222,8 +237,15 @@ namespace networkApp
 
             ovProto.Text = $"{_ctx.Messaging.SessionCount}";
             ovProtoSub.Text = Localization.Pick(
-                $"phiên E2E · {_ctx.Messaging.RejectedConnections} kết nối bị loại vì lý do an ninh · {_ctx.Messaging.RefusedConnections} bị chặn flood",
-                $"E2E session(s) · {_ctx.Messaging.RejectedConnections} rejected for security · {_ctx.Messaging.RefusedConnections} flood-refused");
+                $"phiên E2E · {_ctx.Messaging.RejectedConnections} bị từ chối · {_ctx.Messaging.RefusedConnections} chặn flood",
+                $"E2E session(s) · {_ctx.Messaging.RejectedConnections} rejected · {_ctx.Messaging.RefusedConnections} flood-refused");
+        }
+
+        // Five cards need about 140 px each; below that two rows read better than truncated labels.
+        private void ovCards_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            int cols = e.NewSize.Width < 700 ? 3 : 5;
+            if (ovCards.Columns != cols) ovCards.Columns = cols;
         }
 
         private System.Windows.Media.Brush ScoreBrush(int score)
@@ -247,7 +269,7 @@ namespace networkApp
             if (_ctx is null || cmbIface.SelectedItem is not LocalInterface iface) return;
             if (chkConsent.IsChecked != true)
             {
-                txtLanStatus.Text = Localization.T("S_NeedConsent");
+                SetLanStatus(Localization.T("S_NeedConsent"));
                 txtLanStatus.Foreground = (System.Windows.Media.Brush)FindResource("DangerText");
                 return;
             }
@@ -267,9 +289,9 @@ namespace networkApp
             var progress = new Progress<ScanProgress>(p =>
             {
                 barLan.Value = p.Phase == "sweep" ? p.Done * 50.0 / Math.Max(1, p.Total) : 50 + p.Done * 50.0 / Math.Max(1, p.Total);
-                txtLanStatus.Text = p.Phase == "sweep"
+                SetLanStatus(p.Phase == "sweep"
                     ? Localization.Pick($"Pha 1/3 · ping sweep {range} · {p.Done}/{p.Total}", $"Phase 1/3 · ping sweep {range} · {p.Done}/{p.Total}")
-                    : Localization.Pick($"Pha 3/3 · quét cổng & thăm dò dịch vụ · {p.Done}/{p.Total} máy", $"Phase 3/3 · port scan & service probing · {p.Done}/{p.Total} hosts");
+                    : Localization.Pick($"Pha 3/3 · quét cổng & thăm dò dịch vụ · {p.Done}/{p.Total} máy", $"Phase 3/3 · port scan & service probing · {p.Done}/{p.Total} hosts"));
             });
 
             try
@@ -281,9 +303,9 @@ namespace networkApp
                 foreach (var h in result) UpsertHost(h); // final state (already on the UI thread)
 
                 int risky = result.Count(h => h.MaxRisk >= Severity.High);
-                txtLanStatus.Text = Localization.Pick(
+                SetLanStatus(Localization.Pick(
                     $"Xong trong {sw.Elapsed.TotalSeconds:0.0}s · {result.Count} máy · {result.Sum(h => h.Services.Count)} dịch vụ mở · {risky} máy rủi ro cao",
-                    $"Done in {sw.Elapsed.TotalSeconds:0.0}s · {result.Count} hosts · {result.Sum(h => h.Services.Count)} open services · {risky} high-risk hosts");
+                    $"Done in {sw.Elapsed.TotalSeconds:0.0}s · {result.Count} host(s) · {result.Sum(h => h.Services.Count)} open service(s) · {risky} high-risk"));
                 barLan.Value = 100;
 
                 foreach (var h in result)
@@ -294,8 +316,8 @@ namespace networkApp
                             dedupeKey: $"lan:{h.Ip}:{s.Port}");
                 RefreshOverview();
             }
-            catch (OperationCanceledException) { txtLanStatus.Text = Localization.Pick("Đã dừng.", "Stopped."); }
-            catch (Exception ex) { txtLanStatus.Text = ex.Message; }
+            catch (OperationCanceledException) { SetLanStatus(Localization.Pick("Đã dừng.", "Stopped.")); }
+            catch (Exception ex) { SetLanStatus(ex.Message); }
             finally
             {
                 btnScanLan.IsEnabled = true;
@@ -303,8 +325,17 @@ namespace networkApp
             }
         }
 
+        private string _lanStatusRaw = "";
+
+        private void SetLanStatus(string text)
+        {
+            _lanStatusRaw = text;
+            txtLanStatus.Text = Privacy.Mask(text);
+        }
+
         private void UpsertHost(HostResult h)
         {
+            Privacy.RegisterNetworkName(h.HostName);
             string ip = h.Ip.ToString();
             if (_hostByIp.TryGetValue(ip, out var vm)) { vm.Update(h); return; }
             vm = new HostRowVm(h);
@@ -340,15 +371,17 @@ namespace networkApp
 
         private void ShowAudit(HostAuditReport r)
         {
+            foreach (var n in r.Networks) Privacy.RegisterNetworkName(n.Name);
+            Privacy.RegisterNetworkName(r.Wifi?.Ssid);
             devScore.Text = $"{r.Score}";
             devScore.Foreground = ScoreBrush(r.Score);
             string fw = string.Join("  ", r.Firewall.Select(kv => $"{kv.Key}: {(kv.Value is null ? "?" : kv.Value.Value ? "ON" : "OFF")}"));
             string nets = string.Join(", ", r.Networks.Select(n => $"{n.Name} ({n.Category})"));
             string wifi = r.Wifi is null ? "" : $"\nWi-Fi: {r.Wifi.Ssid} · {r.Wifi.Authentication} · {r.Wifi.Cipher} · {r.Wifi.Signal} {r.Wifi.Band}";
             int exposed = r.Listeners.Count(l => l.Protocol.StartsWith("TCP") && l.IsExposed);
-            devFacts.Text = $"Firewall — {fw}\n{nets}{wifi}\n" +
+            devFacts.Text = Privacy.Mask($"Firewall — {fw}\n{nets}{wifi}\n" +
                             Localization.Pick($"{r.Listeners.Count} socket lắng nghe · {exposed} TCP lộ ra mạng",
-                                              $"{r.Listeners.Count} listening sockets · {exposed} TCP exposed");
+                                              $"{r.Listeners.Count} listening sockets · {exposed} TCP exposed"));
             lstFindings.ItemsSource = r.Findings.Select(f => new FindingRowVm { Severity = f.Severity, Title = f.Title, Detail = f.Detail }).ToList();
             ShowListeners();
         }
@@ -393,7 +426,7 @@ namespace networkApp
             if (added == 0) return;
             txtTraceHint.Visibility = Visibility.Collapsed;
             double ent = SecurityLab.ShannonEntropy(_entropySample.ToArray());
-            txtInspStats.Text = $"{_traceFrames:N0} records · {_traceBytes / 1024.0:N0} KB · ciphertext entropy {ent:0.00} bit/B (sample {_entropySample.Count:N0} B)";
+            txtInspStats.Text = $"{_traceFrames:N0} records · {Fmt.Bytes(_traceBytes)} · ciphertext entropy {ent:0.00} bit/B (sample {_entropySample.Count:N0} B)";
             if (lstTrace.Items.Count > 0) lstTrace.ScrollIntoView(lstTrace.Items[^1]);
         }
 
@@ -450,9 +483,13 @@ namespace networkApp
         //  Tools
         // =====================================================================
 
+        // The console keeps the raw text so privacy mode can be switched off without losing detail.
+        private readonly System.Text.StringBuilder _consoleRaw = new();
+
         private void Console(string line) => Dispatcher.BeginInvoke(() =>
         {
-            txtConsole.AppendText(line + Environment.NewLine);
+            _consoleRaw.AppendLine(line);
+            txtConsole.AppendText(Privacy.Mask(line) + Environment.NewLine);
             txtConsole.ScrollToEnd();
         });
 
@@ -529,8 +566,9 @@ namespace networkApp
             if (_ctx is null) return;
             try
             {
+                Func<string, string>? redact = Privacy.Enabled && AppSettings.Current.PrivacyInReports ? Privacy.Mask : null;
                 string path = ReportExporter.Export(_ctx.ReportFolder, _ctx.MachineName, _ctx.Crypto.Fingerprint, _lastAudit,
-                    _lastLan, _lab.Select(l => l.Result).ToList(), _ctx.Log.Snapshot());
+                    _lastLan, _lab.Select(l => l.Result).ToList(), _ctx.Log.Snapshot(), redact);
                 Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
             }
             catch (Exception ex)

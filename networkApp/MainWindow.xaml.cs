@@ -46,10 +46,15 @@ namespace networkApp
 
         public MainWindow()
         {
+            AppSettings.Load();
+            Privacy.Initialize();
             Localization.Initialize();
             InitializeComponent();
 
             _profile = AppProfile.Acquire();
+            Privacy.RegisterDeviceName(_profile.DisplayName);
+            Privacy.RegisterDeviceName(Environment.MachineName);
+            Privacy.RegisterDeviceName(Environment.UserName);
             _crypto = new CryptoService(_profile.DataDir, preferHardware: true);
             _trust = new TrustStore(_profile.DataDir);
             _policy = SecurityPolicy.Load(_profile.DataDir);
@@ -107,6 +112,11 @@ namespace networkApp
             _statsTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => UpdateNetStats(), Dispatcher);
             _statsTimer.Start();
             UpdateNetStats();
+
+            settingsView.LanguageChanged += OnLanguageChanged;
+            settingsView.Closed += () => (lstPeers.SelectedItem is null ? (IInputElement)btnSettings : txtInput).Focus();
+            Privacy.Changed += () => Ui(OnPrivacyChanged);
+            UpdatePrivacyButton();
         }
 
         private void Ui(Action a) => Dispatcher.BeginInvoke(a);
@@ -255,7 +265,7 @@ namespace networkApp
                     Localization.Pick($"Danh tính của \"{info.Name}\" đã thay đổi", $"Identity of \"{info.Name}\" changed"),
                     $"{old.Fingerprint} → {info.Fingerprint} · {info.RemoteEndPoint}");
                 MessageBox.Show(this,
-                    Fmt.F("L_KeyChangedBody", info.Name, old.Fingerprint, info.Fingerprint, old.Verified ? Localization.T("L_WasVerified") : ""),
+                    Privacy.Mask(Fmt.F("L_KeyChangedBody", info.Name, old.Fingerprint, info.Fingerprint, old.Verified ? Localization.T("L_WasVerified") : "")),
                     Localization.T("L_KeyChangedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             else if (obs.IsNew)
@@ -388,11 +398,13 @@ namespace networkApp
         private void RefreshHeader()
         {
             if (_active is not { } p) return;
-            txtChatTitle.Text = p.Name;
+            txtChatTitle.Text = Privacy.Name(p.Name);
             txtAvatar.Text = p.Initials;
-            txtPeerFp.Text = $"ID {p.Fingerprint}" + (string.IsNullOrEmpty(p.Endpoint) ? "" : $"  ·  {p.Endpoint}");
+            string id = Privacy.Mask(p.Fingerprint);
+            txtPeerFp.Text = (id == p.Fingerprint ? $"ID {id}" : id) // an alias already reads "ID-xxxx"
+                           + (string.IsNullOrEmpty(p.Endpoint) ? "" : $"  ·  {Privacy.Mask(p.Endpoint)}");
             txtChatSub.Text = p.IsConnected
-                ? Fmt.F("L_SecureSub", p.SessionId ?? "-", p.Suite == Handshake.SuiteHybrid ? "ECDHE + ML-KEM-768 (post-quantum)" : "ECDHE-P256")
+                ? Fmt.F("L_SecureSub", Privacy.SessionId(p.SessionId ?? "-"), p.Suite == Handshake.SuiteHybrid ? "ECDHE + ML-KEM-768 (post-quantum)" : "ECDHE-P256")
                 : Localization.T(p.IsDiscovered ? "L_OnlineSub" : "L_OfflineSub");
             txtChatSub.Foreground = (System.Windows.Media.Brush)FindResource(p.IsConnected ? "SuccessText" : "Muted");
             badgeVerified.Visibility = p.IsVerified ? Visibility.Visible : Visibility.Collapsed;
@@ -424,7 +436,7 @@ namespace networkApp
                 return;
             }
             txtSafety.FontSize = 20;
-            txtSafety.Text = CryptoService.SafetyNumber(_crypto.PublicKey, p.PublicKey);
+            txtSafety.Text = Privacy.SafetyNumber(CryptoService.SafetyNumber(_crypto.PublicKey, p.PublicKey));
             btnVerify.Visibility = Visibility.Visible;
             btnVerify.Content = Localization.T(p.IsVerified ? "L_Unverify" : "L_MarkVerified");
             btnVerify.Style = (Style)FindResource(p.IsVerified ? "BtnLight" : "BtnSuccess");
@@ -632,9 +644,38 @@ namespace networkApp
             navSecurity.Style = (Style)FindResource(security ? "BtnPrimary" : "NavIdle");
         }
 
-        private void btnLang_Click(object sender, RoutedEventArgs e)
+        private void btnSettings_Click(object sender, RoutedEventArgs e) => settingsView.Open();
+
+        private void btnPrivacy_Click(object sender, RoutedEventArgs e)
         {
-            Localization.Toggle();
+            Privacy.Set(!Privacy.Enabled);
+            SetStatus(Localization.T(Privacy.Enabled ? "L_PrivacyOn" : "L_PrivacyOff"));
+        }
+
+        private void UpdatePrivacyButton()
+        {
+            btnPrivacy.Content = Privacy.Enabled ? "" : ""; // Hide / View glyphs
+            btnPrivacy.Style = (Style)FindResource(Privacy.Enabled ? "BtnPrivacyOn" : "BtnSideIcon");
+            btnPrivacy.SetResourceReference(ToolTipProperty, Privacy.Enabled ? "L_PrivacyOnTip" : "L_PrivacyOffTip");
+        }
+
+        /// <summary>Re-renders every place that shows an address, identifier or name.</summary>
+        private void OnPrivacyChanged()
+        {
+            UpdatePrivacyButton();
+            settingsView.SyncPrivacySwitch();
+            UpdateIdentityCard();
+            foreach (var p in _peers) p.RefreshTexts();
+            foreach (var t in _transfers.Values) t.RefreshTexts();
+            lstMessages.Items.Refresh();
+            RefreshHeader();
+            if (pnlSafety.Visibility == Visibility.Visible) RefreshSafety();
+            txtStatus.Text = Privacy.Mask(_rawStatus ?? Localization.T("L_StatusReady"));
+            securityView.RefreshPrivacy();
+        }
+
+        private void OnLanguageChanged()
+        {
             securityView.RefreshTexts();
             foreach (var p in _peers) p.RefreshTexts();
             foreach (var t in _transfers.Values) t.RefreshTexts();
@@ -650,11 +691,11 @@ namespace networkApp
 
         private void UpdateIdentityCard()
         {
-            txtMyName.Text = _profile.DisplayName;
+            txtMyName.Text = Privacy.Name(_profile.DisplayName);
             var ifaces = _discovery.Interfaces;
-            txtIP.Text = _discovery.Primary?.Address.ToString() ?? "127.0.0.1";
-            txtIP.ToolTip = Localization.T("L_InterfacesTip") + "\n" + (ifaces.Count == 0 ? "—" : string.Join("\n", ifaces.Select(i => "• " + i)));
-            txtFingerprint.Text = _crypto.Fingerprint;
+            txtIP.Text = Privacy.Mask(_discovery.Primary?.Address.ToString() ?? "127.0.0.1");
+            txtIP.ToolTip = Privacy.Mask(Localization.T("L_InterfacesTip") + "\n" + (ifaces.Count == 0 ? "—" : string.Join("\n", ifaces.Select(i => "• " + i))));
+            txtFingerprint.Text = Privacy.Mask(_crypto.Fingerprint);
             string storage = _crypto.Storage == KeyStorage.Tpm ? "🔐 TPM 2.0" : "🔑 DPAPI";
             string pq = MessagingService.PostQuantumAvailable ? "ML-KEM-768 ✓" : "ECDHE only";
             txtPorts.Text = $"TCP :{_messaging.ListenPort}  UDP :{DiscoveryService.DefaultPort}" +
@@ -676,12 +717,18 @@ namespace networkApp
             txtNetStats.Text = $"{_messaging.SessionCount} session(s)   ↑ {Fmt.Bytes(up)}/s  ↓ {Fmt.Bytes(down)}/s   Σ ↑ {Fmt.Bytes(sent)}  ↓ {Fmt.Bytes(recv)}";
         }
 
-        private void SetStatus(string text) => txtStatus.Text = text;
+        private string? _rawStatus;
+
+        private void SetStatus(string text)
+        {
+            _rawStatus = text;
+            txtStatus.Text = Privacy.Mask(text);
+        }
 
         /// <summary>Flash the taskbar button without stealing focus.</summary>
         private void FlashIfInactive()
         {
-            if (IsActive) return;
+            if (IsActive || !AppSettings.Current.FlashTaskbar) return;
             try
             {
                 var info = new NativeMethods.FLASHWINFO

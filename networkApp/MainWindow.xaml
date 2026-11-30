@@ -40,7 +40,7 @@
         <!-- ============ System line ============ -->
         <DataTemplate x:Key="TplSystem">
             <Border HorizontalAlignment="Center" Margin="0,6" Padding="10,3" CornerRadius="10" Background="#E2E8F0">
-                <TextBlock Text="{Binding Text}" FontSize="11.5" Foreground="{StaticResource Muted}"
+                <TextBlock Text="{Binding Text, Converter={StaticResource Priv}}" FontSize="11.5" Foreground="{StaticResource Muted}"
                            TextWrapping="Wrap" TextAlignment="Center" MaxWidth="560"/>
             </Border>
         </DataTemplate>
@@ -48,7 +48,7 @@
         <DataTemplate x:Key="TplWarning">
             <Border HorizontalAlignment="Stretch" Margin="20,6" Padding="12,8" CornerRadius="10"
                     Background="{StaticResource WarnSoft}" BorderBrush="{StaticResource Warn}" BorderThickness="1">
-                <TextBlock Text="{Binding Text}" FontSize="12.5" Foreground="{StaticResource WarnText}"
+                <TextBlock Text="{Binding Text, Converter={StaticResource Priv}}" FontSize="12.5" Foreground="{StaticResource WarnText}"
                            FontWeight="SemiBold" TextWrapping="Wrap"/>
             </Border>
         </DataTemplate>
@@ -74,15 +74,15 @@
                         <TextBlock Text="{Binding FileName}" FontWeight="SemiBold" FontSize="14"
                                    Foreground="{StaticResource Text}" TextTrimming="CharacterEllipsis"
                                    ToolTip="{Binding FileName}"/>
-                        <TextBlock Text="{Binding MetaText}" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="0,1,0,0"/>
-                        <TextBlock x:Name="status" Text="{Binding StatusText}" FontSize="12" Margin="0,6,0,0"
+                        <TextBlock Text="{Binding MetaText, Converter={StaticResource Priv}}" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="0,1,0,0"/>
+                        <TextBlock x:Name="status" Text="{Binding StatusText, Converter={StaticResource Priv}}" FontSize="12" Margin="0,6,0,0"
                                    Foreground="{StaticResource Primary}" TextWrapping="Wrap"/>
                         <ProgressBar x:Name="bar" Style="{StaticResource SlimProgress}" Margin="0,7,0,0"
                                      Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}"
                                      IsIndeterminate="{Binding IsIndeterminate, Mode=OneWay}"
                                      Visibility="{Binding ShowProgress, Converter={StaticResource B2V}}"/>
                         <TextBlock Text="{Binding MetricsText}" FontSize="11" Foreground="{StaticResource Muted}"
-                                   FontFamily="{StaticResource Mono}" Margin="0,5,0,0"/>
+                                   FontFamily="{StaticResource Mono}" Margin="0,5,0,0" Style="{StaticResource HideEmpty}"/>
                         <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                             <Button Style="{StaticResource BtnSuccess}" Content="{DynamicResource L_Accept}" Padding="16,6"
                                     Margin="0,0,8,0" Click="TransferAccept_Click"
@@ -145,7 +145,7 @@
                 </Grid>
                 <StackPanel Grid.Column="2" VerticalAlignment="Center">
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="{Binding Name}" Foreground="{StaticResource SideText}" FontWeight="SemiBold"
+                        <TextBlock Text="{Binding Name, Converter={StaticResource PrivName}}" Foreground="{StaticResource SideText}" FontWeight="SemiBold"
                                    TextTrimming="CharacterEllipsis" MaxWidth="150"/>
                         <Border Style="{StaticResource Pill}" Background="#1E40AF"
                                 Visibility="{Binding IsNew, Converter={StaticResource B2V}}">
@@ -157,10 +157,10 @@
                         </Border>
                     </StackPanel>
                     <TextBlock Foreground="{StaticResource SideMuted}" FontSize="11" TextTrimming="CharacterEllipsis">
-                        <Run Text="{Binding Endpoint, Mode=OneWay}"/>
+                        <Run Text="{Binding Endpoint, Mode=OneWay, Converter={StaticResource Priv}}"/>
                     </TextBlock>
                     <TextBlock Foreground="#64748B" FontSize="10.5" FontFamily="{StaticResource Mono}"
-                               Text="{Binding ShortFingerprint}"/>
+                               Text="{Binding ShortFingerprint, Converter={StaticResource Priv}}"/>
                 </StackPanel>
                 <StackPanel Grid.Column="3" VerticalAlignment="Center" HorizontalAlignment="Right">
                     <Border CornerRadius="9" Background="{StaticResource Primary}" MinWidth="18" Height="18" Padding="5,0"
@@ -261,10 +261,15 @@
                         </StackPanel>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                        <Button Style="{StaticResource BtnSideIcon}" Content="📂" Margin="0,0,6,0"
+                        <Button Style="{StaticResource BtnSideIcon}" Content="&#xE838;" FontFamily="{StaticResource Icons}"
+                                FontWeight="Normal" Margin="0,0,6,0"
                                 ToolTip="{DynamicResource L_OpenDownloads}" Click="btnOpenDownloads_Click"/>
-                        <Button x:Name="btnLang" Style="{StaticResource BtnSideIcon}" Width="34" FontSize="11"
-                                Content="{DynamicResource L_LangToggle}" Click="btnLang_Click"/>
+                        <Button x:Name="btnPrivacy" Style="{StaticResource BtnSideIcon}" Content="&#xE890;"
+                                FontFamily="{StaticResource Icons}" FontWeight="Normal" Margin="0,0,6,0"
+                                ToolTip="{DynamicResource L_PrivacyOffTip}" Click="btnPrivacy_Click"/>
+                        <Button x:Name="btnSettings" Style="{StaticResource BtnSideIcon}" Content="&#xE713;"
+                                FontFamily="{StaticResource Icons}" FontWeight="Normal"
+                                ToolTip="{DynamicResource L_Settings}" Click="btnSettings_Click"/>
                     </StackPanel>
                 </Grid>
                 <Border Background="{StaticResource SideCard}" CornerRadius="10" Padding="3" Margin="0,14,0,0"
@@ -394,7 +399,7 @@
                             </Border>
                         </StackPanel>
                         <TextBlock x:Name="txtChatSub" FontSize="11.5" Foreground="{StaticResource Muted}" Margin="0,2,0,0"
-                                   TextTrimming="CharacterEllipsis"/>
+                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                         <TextBlock x:Name="txtPeerFp" FontSize="11" Foreground="{StaticResource Muted}"
                                    FontFamily="{StaticResource Mono}" Margin="0,1,0,0"/>
                     </StackPanel>
@@ -441,7 +446,7 @@
                          VirtualizingPanel.ScrollUnit="Pixel"/>
 
                 <!-- Empty state -->
-                <StackPanel x:Name="pnlEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="520">
+                <StackPanel x:Name="pnlEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="580" Margin="24,0">
                     <Border Width="84" Height="84" CornerRadius="24" HorizontalAlignment="Center">
                         <Border.Background>
                             <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
@@ -458,10 +463,10 @@
                     <Border Background="{StaticResource Surface}" CornerRadius="12" Padding="18,14" Margin="0,20,0,0"
                             BorderBrush="{StaticResource Border}" BorderThickness="1">
                         <StackPanel>
-                            <TextBlock Text="{DynamicResource L_Feat1}" Foreground="{StaticResource Text}" Margin="0,3"/>
-                            <TextBlock Text="{DynamicResource L_Feat2}" Foreground="{StaticResource Text}" Margin="0,3"/>
-                            <TextBlock Text="{DynamicResource L_Feat3}" Foreground="{StaticResource Text}" Margin="0,3"/>
-                            <TextBlock Text="{DynamicResource L_Feat4}" Foreground="{StaticResource Text}" Margin="0,3"/>
+                            <TextBlock Text="{DynamicResource L_Feat1}" Foreground="{StaticResource Text}" Margin="0,3" TextWrapping="Wrap"/>
+                            <TextBlock Text="{DynamicResource L_Feat2}" Foreground="{StaticResource Text}" Margin="0,3" TextWrapping="Wrap"/>
+                            <TextBlock Text="{DynamicResource L_Feat3}" Foreground="{StaticResource Text}" Margin="0,3" TextWrapping="Wrap"/>
+                            <TextBlock Text="{DynamicResource L_Feat4}" Foreground="{StaticResource Text}" Margin="0,3" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -488,7 +493,8 @@
                         <ColumnDefinition Width="10"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <Button x:Name="btnFile" Style="{StaticResource BtnLight}" Content="📎" FontSize="16" Width="44" Height="42"
+                    <Button x:Name="btnFile" Style="{StaticResource BtnLight}" Content="&#xE723;" FontSize="16" Width="44" Height="42"
+                            FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontWeight="Normal"
                             Padding="0" ToolTip="{DynamicResource L_FileTooltip}" Click="btnFile_Click"
                             VerticalAlignment="Bottom"/>
                     <TextBox Grid.Column="2" x:Name="txtInput" Style="{StaticResource Input}" MinHeight="42" MaxHeight="140"
@@ -504,11 +510,18 @@
         <!-- ======================= STATUS BAR ======================= -->
         <Border Grid.Row="1" Grid.ColumnSpan="2" Background="{StaticResource StatusBg}" Padding="16,5">
             <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
                 <TextBlock x:Name="txtStatus" Text="{DynamicResource L_StatusReady}" Foreground="#CBD5E1" FontSize="11.5"
-                           TextTrimming="CharacterEllipsis" Margin="0,0,420,0"/>
-                <TextBlock x:Name="txtNetStats" HorizontalAlignment="Right" Foreground="{StaticResource SideMuted}"
+                           TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/>
+                <TextBlock Grid.Column="1" x:Name="txtNetStats" Foreground="{StaticResource SideMuted}"
                            FontSize="11" FontFamily="{StaticResource Mono}"/>
             </Grid>
         </Border>
+
+        <!-- ======================= SETTINGS OVERLAY ======================= -->
+        <local:SettingsView x:Name="settingsView" Grid.RowSpan="2" Grid.ColumnSpan="2" Visibility="Collapsed"/>
     </Grid>
 </Window>

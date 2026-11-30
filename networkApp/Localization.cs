@@ -20,8 +20,37 @@ namespace networkApp
         // key → (Vietnamese, English)
         private static readonly Dictionary<string, (string vi, string en)> Strings = new()
         {
-            // The toggle shows the language it switches TO
-            ["L_LangToggle"] = ("EN", "VI"),
+            // ---- Settings & privacy ----
+            ["L_Settings"] = ("Cài đặt", "Settings"),
+            ["L_SetLanguage"] = ("NGÔN NGỮ", "LANGUAGE"),
+            ["L_SetPrivacy"] = ("QUYỀN RIÊNG TƯ", "PRIVACY"),
+            ["L_PrivacyMode"] = ("Ẩn thông tin nhạy cảm trên màn hình", "Hide sensitive details on screen"),
+            ["L_PrivacyModeTip"] = ("Che địa chỉ và định danh trong cửa sổ, để ảnh chụp hay chia sẻ màn hình không làm lộ chúng. Bật/tắt nhanh bằng nút con mắt ở góc trên.",
+                                    "Masks addresses and identifiers in the window so screenshots and screen sharing do not expose them. Toggle it quickly with the eye button at the top."),
+            ["L_PrivacyStartup"] = ("Bật sẵn mỗi khi mở app", "Turn on when the app starts"),
+            ["L_PrivacyWhat"] = ("THÔNG TIN ĐƯỢC CHE", "WHAT TO HIDE"),
+            ["L_HideIp"] = ("Địa chỉ IP", "IP addresses"),
+            ["L_HideIpTip"] = ("Mỗi địa chỉ (kèm port) hiện thành nhãn như IP-7C1E. Nhãn đổi mỗi lần mở app nên các ảnh chụp không thể ghép với nhau. Riêng 0.0.0.0 (mọi card mạng) giữ nguyên.",
+                               "Each address, with its port, becomes a label such as IP-7C1E. Labels change every time the app starts, so screenshots cannot be linked. 0.0.0.0 (all interfaces) is shown as is."),
+            ["L_HideMac"] = ("Địa chỉ MAC", "MAC addresses"),
+            ["L_HideMacTip"] = ("Hiện thành nhãn như MAC-91AB, che cả mã nhà sản xuất.", "Shown as a label such as MAC-91AB, vendor part included."),
+            ["L_HideId"] = ("Fingerprint, safety number và mã phiên", "Fingerprints, safety numbers and session IDs"),
+            ["L_HideIdTip"] = ("Fingerprint hiện thành nhãn như ID-4F2A. Nút sao chép vẫn chép giá trị đầy đủ.",
+                               "Fingerprints become a label such as ID-4F2A. The copy button still copies the full value."),
+            ["L_HideNet"] = ("Tên Wi-Fi, tên mạng và hostname", "Wi-Fi, network and host names"),
+            ["L_HideNetTip"] = ("Che toàn bộ, kể cả chữ đầu và độ dài. Tên Wi-Fi có thể cho biết vị trí của bạn.",
+                                "Hidden completely, including the first letter and length. A Wi-Fi name can reveal where you are."),
+            ["L_HideDev"] = ("Tên thiết bị (máy này và các peer)", "Device names (this PC and peers)"),
+            ["L_HideDevTip"] = ("Tên máy Windows thường chứa tên người dùng.", "Windows computer names often contain the owner's name."),
+            ["L_PrivacyReports"] = ("Áp dụng cho báo cáo HTML khi xuất", "Apply to exported HTML reports"),
+            ["L_SetNotify"] = ("THÔNG BÁO", "NOTIFICATIONS"),
+            ["L_FlashTaskbar"] = ("Nhấp nháy taskbar khi có tin nhắn hoặc file mới", "Flash the taskbar for new messages and file offers"),
+            ["L_SettingsSaved"] = ("Thay đổi được lưu tự động.", "Changes are saved automatically."),
+            ["L_Done"] = ("Xong", "Done"),
+            ["L_PrivacyOnTip"] = ("Chế độ riêng tư đang bật — bấm để hiện thông tin", "Privacy mode is on — click to show details"),
+            ["L_PrivacyOffTip"] = ("Ẩn thông tin nhạy cảm (chế độ riêng tư)", "Hide sensitive details (privacy mode)"),
+            ["L_PrivacyOn"] = ("Đã bật chế độ riêng tư", "Privacy mode on"),
+            ["L_PrivacyOff"] = ("Đã tắt chế độ riêng tư", "Privacy mode off"),
 
             // ---- Sidebar ----
             ["L_Tagline"] = ("Mạng LAN mã hóa đầu-cuối", "End-to-end encrypted LAN"),
@@ -157,7 +186,7 @@ namespace networkApp
             ["S_TabTools"] = ("Công cụ", "Tools"),
 
             ["S_CardDevice"] = ("ĐIỂM MÁY NÀY", "DEVICE SCORE"),
-            ["S_CardLan"] = ("THIẾT BỊ TRONG LAN", "LAN DEVICES"),
+            ["S_CardLan"] = ("THIẾT BỊ LAN", "LAN DEVICES"),
             ["S_CardMonitor"] = ("GIÁM SÁT ARP", "ARP MONITOR"),
             ["S_CardLab"] = ("ATTACK LAB", "ATTACK LAB"),
             ["S_CardProtocol"] = ("GIAO THỨC HLC3", "HLC3 PROTOCOL"),
@@ -188,8 +217,8 @@ namespace networkApp
             ["S_InspHint"] = ("Gửi một tin nhắn hoặc file cho peer để thấy bắt tay hybrid ECDHE + ML-KEM, chữ ký ECDSA và các record AES-GCM.",
                               "Send a message or file to a peer to watch the hybrid ECDHE + ML-KEM handshake, ECDSA signature and AES-GCM records."),
 
-            ["S_LabIntro"] = ("Tự tấn công chính giao thức của app bằng proxy MITM trên 127.0.0.1 — 19 kịch bản, mỗi kịch bản có bằng chứng đo được (kèm nhóm đối chứng khi cần). Chạy cô lập, không ảnh hưởng phiên thật.",
-                              "Attack the app's own protocol through a MITM proxy on 127.0.0.1 — 19 scenarios, each with measured evidence (with control runs where meaningful). Real sessions are not affected."),
+            ["S_LabIntro"] = ("Tự tấn công chính giao thức của app bằng proxy MITM trên giao diện loopback — 19 kịch bản, mỗi kịch bản có bằng chứng đo được (kèm nhóm đối chứng khi cần). Chạy cô lập, không ảnh hưởng phiên thật.",
+                              "Attack the app's own protocol through a MITM proxy on the loopback interface — 19 scenarios, each with measured evidence (with control runs where meaningful). Real sessions are not affected."),
 
             ["S_Posture"] = ("CẤU HÌNH MẬT MÃ", "CRYPTOGRAPHIC POSTURE"),
             ["S_Policies"] = ("CHÍNH SÁCH", "POLICIES"),

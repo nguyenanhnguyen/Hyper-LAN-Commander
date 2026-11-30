@@ -15,6 +15,7 @@
             <Setter Property="Padding" Value="16,14"/>
         </Style>
         <Style x:Key="CardLabel" TargetType="TextBlock">
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
             <Setter Property="FontSize" Value="10.5"/>
             <Setter Property="FontWeight" Value="Bold"/>
             <Setter Property="Foreground" Value="{StaticResource Muted}"/>
@@ -34,6 +35,26 @@
             </Border>
         </DataTemplate>
 
+        <!-- Tab strip wraps in order on narrow windows (the default TabPanel moves the selected row to the bottom) -->
+        <Style TargetType="TabControl">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabControl">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <WrapPanel IsItemsHost="True"/>
+                            <!-- The part name lets screen readers and UI Automation reach the selected tab's content -->
+                            <ContentPresenter x:Name="PART_SelectedContentHost" Grid.Row="1" ContentSource="SelectedContent"
+                                              Margin="{TemplateBinding Padding}"/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Pill tabs -->
         <Style TargetType="TabItem">
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
@@ -41,7 +62,7 @@
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TabItem">
-                        <Border x:Name="bd" CornerRadius="8" Padding="14,7" Margin="0,0,6,0" Background="Transparent">
+                        <Border x:Name="bd" CornerRadius="8" Padding="14,7" Margin="0,0,6,4" Background="Transparent">
                             <ContentPresenter ContentSource="Header" TextElement.FontWeight="SemiBold"
                                               TextElement.Foreground="{StaticResource Muted}" x:Name="cp"/>
                         </Border>
@@ -64,6 +85,7 @@
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
             <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="ItemContainerStyle">
                 <Setter.Value>
                     <Style TargetType="ListBoxItem">
@@ -107,11 +129,17 @@
 
         <!-- Header -->
         <Grid Margin="0,0,0,12">
-            <StackPanel>
-                <TextBlock Text="{DynamicResource S_Title}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource Text}"/>
-                <TextBlock Text="{DynamicResource S_Subtitle}" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Margin="0,0,16,0">
+                <TextBlock Text="{DynamicResource S_Title}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource Text}"
+                           TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="{DynamicResource S_Subtitle}" Foreground="{StaticResource Muted}" Margin="0,2,0,0"
+                           TextTrimming="CharacterEllipsis"/>
             </StackPanel>
-            <Button HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource BtnLight}"
+            <Button Grid.Column="1" VerticalAlignment="Center" Style="{StaticResource BtnLight}"
                     Click="btnExport_Click">
                 <StackPanel Orientation="Horizontal">
                     <TextBlock Text="⤓  "/>
@@ -120,7 +148,8 @@
             </Button>
         </Grid>
 
-        <TabControl Grid.Row="1" x:Name="tabs" Background="Transparent" BorderThickness="0" Padding="0,12,0,0">
+        <TabControl Grid.Row="1" x:Name="tabs" Background="Transparent" BorderThickness="0" Padding="0,8,0,0"
+                    FocusVisualStyle="{x:Null}">
 
             <!-- ===================== OVERVIEW ===================== -->
             <TabItem Header="{DynamicResource S_TabOverview}">
@@ -131,36 +160,36 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <UniformGrid Columns="5" Margin="-6,0">
-                        <Border Style="{StaticResource Card}" Margin="6,0">
+                    <UniformGrid x:Name="ovCards" Columns="5" Margin="-6,0,-6,-12" SizeChanged="ovCards_SizeChanged">
+                        <Border Style="{StaticResource Card}" Margin="6,0,6,12">
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource S_CardDevice}" Style="{StaticResource CardLabel}"/>
                                 <TextBlock x:Name="ovScore" Text="—" FontSize="30" FontWeight="Black" Margin="0,4,0,0"/>
                                 <TextBlock x:Name="ovScoreSub" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
-                        <Border Style="{StaticResource Card}" Margin="6,0">
+                        <Border Style="{StaticResource Card}" Margin="6,0,6,12">
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource S_CardLan}" Style="{StaticResource CardLabel}"/>
                                 <TextBlock x:Name="ovLan" Text="—" FontSize="30" FontWeight="Black" Margin="0,4,0,0"/>
                                 <TextBlock x:Name="ovLanSub" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
-                        <Border Style="{StaticResource Card}" Margin="6,0">
+                        <Border Style="{StaticResource Card}" Margin="6,0,6,12">
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource S_CardMonitor}" Style="{StaticResource CardLabel}"/>
                                 <TextBlock x:Name="ovMon" Text="—" FontSize="30" FontWeight="Black" Margin="0,4,0,0"/>
                                 <TextBlock x:Name="ovMonSub" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
-                        <Border Style="{StaticResource Card}" Margin="6,0">
+                        <Border Style="{StaticResource Card}" Margin="6,0,6,12">
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource S_CardLab}" Style="{StaticResource CardLabel}"/>
                                 <TextBlock x:Name="ovLab" Text="—" FontSize="30" FontWeight="Black" Margin="0,4,0,0"/>
                                 <TextBlock x:Name="ovLabSub" FontSize="11" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
-                        <Border Style="{StaticResource Card}" Margin="6,0">
+                        <Border Style="{StaticResource Card}" Margin="6,0,6,12">
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource S_CardProtocol}" Style="{StaticResource CardLabel}"/>
                                 <TextBlock x:Name="ovProto" Text="0" FontSize="30" FontWeight="Black" Margin="0,4,0,0"/>
@@ -217,8 +246,8 @@
                                                        Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
                                             <ContentPresenter Grid.Column="1" Content="{Binding Severity}" ContentTemplate="{StaticResource SevPill}"/>
                                             <StackPanel Grid.Column="2">
-                                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" Foreground="{StaticResource Text}" TextWrapping="Wrap"/>
-                                                <TextBlock Text="{Binding Detail}" FontSize="11.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{Binding Title, Converter={StaticResource Priv}}" FontWeight="SemiBold" Foreground="{StaticResource Text}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{Binding Detail, Converter={StaticResource Priv}}" FontSize="11.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </Grid>
                                     </DataTemplate>
@@ -243,7 +272,13 @@
                     <TextBlock Text="{DynamicResource S_LanIntro}" Style="{StaticResource Intro}"/>
                     <WrapPanel Grid.Row="1" VerticalAlignment="Center">
                         <TextBlock Text="{DynamicResource S_Interface}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                        <ComboBox x:Name="cmbIface" Width="300" Margin="0,0,16,0" VerticalContentAlignment="Center" Height="30"/>
+                        <ComboBox x:Name="cmbIface" Width="300" Margin="0,0,16,0" VerticalContentAlignment="Center" Height="32">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Converter={StaticResource Priv}}"/>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
                         <CheckBox x:Name="chkWhole" Content="{DynamicResource S_WholeSubnet}"/>
                         <CheckBox x:Name="chkConsent" Content="{DynamicResource S_Consent}" FontWeight="SemiBold"/>
                         <Button x:Name="btnScanLan" Style="{StaticResource BtnPrimary}" Content="{DynamicResource S_StartScan}"
@@ -251,10 +286,11 @@
                         <Button x:Name="btnStopLan" Style="{StaticResource BtnLight}" Content="{DynamicResource S_Stop}"
                                 Click="btnStopLan_Click" IsEnabled="False"/>
                     </WrapPanel>
-                    <Grid Grid.Row="2" Margin="0,12,0,8">
-                        <ProgressBar x:Name="barLan" Style="{StaticResource SlimProgress}" Maximum="100" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="txtLanStatus" Foreground="{StaticResource Muted}" FontSize="11.5" Margin="0,14,0,0"/>
-                    </Grid>
+                    <StackPanel Grid.Row="2" Margin="0,14,0,6">
+                        <ProgressBar x:Name="barLan" Style="{StaticResource SlimProgress}" Maximum="100"/>
+                        <TextBlock x:Name="txtLanStatus" Foreground="{StaticResource Muted}" FontSize="11.5" Margin="0,6,0,0"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
                     <ListBox Grid.Row="3" x:Name="lstHosts" Style="{StaticResource PlainList}" Margin="0,8,0,0">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
@@ -267,18 +303,18 @@
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <StackPanel>
-                                                <TextBlock Text="{Binding Ip}" FontFamily="{StaticResource Mono}" FontSize="15" FontWeight="Bold"
+                                                <TextBlock Text="{Binding Ip, Converter={StaticResource Priv}}" FontFamily="{StaticResource Mono}" FontSize="15" FontWeight="Bold"
                                                            Foreground="{StaticResource Text}"/>
                                                 <TextBlock Text="{Binding Tags}" FontSize="10.5" Foreground="{StaticResource Primary}"/>
                                             </StackPanel>
                                             <StackPanel Grid.Column="1">
                                                 <TextBlock Foreground="{StaticResource Text}">
-                                                    <Run Text="{Binding HostName, Mode=OneWay}" FontWeight="SemiBold"/>
+                                                    <Run Text="{Binding HostName, Mode=OneWay, Converter={StaticResource Priv}}" FontWeight="SemiBold"/>
                                                     <Run Text="  "/>
                                                     <Run Text="{Binding Vendor, Mode=OneWay}" Foreground="{StaticResource Muted}"/>
                                                 </TextBlock>
                                                 <TextBlock FontFamily="{StaticResource Mono}" FontSize="11.5" Foreground="{StaticResource Muted}">
-                                                    <Run Text="{Binding Mac, Mode=OneWay}"/>
+                                                    <Run Text="{Binding Mac, Mode=OneWay, Converter={StaticResource Priv}}"/>
                                                     <Run Text="  ·  "/>
                                                     <Run Text="{Binding Summary, Mode=OneWay}"/>
                                                 </TextBlock>
@@ -302,10 +338,10 @@
                                                         <ContentPresenter Grid.Column="1" Content="{Binding Risk}" ContentTemplate="{StaticResource SevPill}"/>
                                                         <StackPanel Grid.Column="2">
                                                             <TextBlock Text="{Binding Why}" FontSize="11.5" Foreground="{StaticResource Text}" TextWrapping="Wrap"/>
-                                                            <TextBlock Text="{Binding Banner}" FontSize="11" FontFamily="{StaticResource Mono}"
+                                                            <TextBlock Text="{Binding Banner, Converter={StaticResource Priv}}" FontSize="11" FontFamily="{StaticResource Mono}"
                                                                        Foreground="{StaticResource Muted}" TextWrapping="Wrap"
                                                                        Visibility="{Binding HasBanner, Converter={StaticResource B2V}}"/>
-                                                            <TextBlock Text="{Binding Issues}" FontSize="11.5" FontWeight="SemiBold"
+                                                            <TextBlock Text="{Binding Issues, Converter={StaticResource Priv}}" FontSize="11.5" FontWeight="SemiBold"
                                                                        Foreground="{StaticResource DangerText}" TextWrapping="Wrap"
                                                                        Visibility="{Binding HasIssues, Converter={StaticResource B2V}}"/>
                                                         </StackPanel>
@@ -358,8 +394,8 @@
                                             </Grid.ColumnDefinitions>
                                             <ContentPresenter Content="{Binding Severity}" ContentTemplate="{StaticResource SevPill}"/>
                                             <StackPanel Grid.Column="1">
-                                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{StaticResource Text}"/>
-                                                <TextBlock Text="{Binding Detail}" FontSize="11.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{Binding Title, Converter={StaticResource Priv}}" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{StaticResource Text}"/>
+                                                <TextBlock Text="{Binding Detail, Converter={StaticResource Priv}}" FontSize="11.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
                                             </StackPanel>
                                         </Grid>
                                     </DataTemplate>
@@ -377,19 +413,22 @@
                             <CheckBox x:Name="chkExposed" Content="{DynamicResource S_OnlyExposed}" IsChecked="True"
                                       Checked="chkExposed_Changed" Unchecked="chkExposed_Changed"/>
                         </StackPanel>
-                        <DataGrid Grid.Row="1" x:Name="gridListeners" AutoGenerateColumns="False" IsReadOnly="True"
-                                  HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderBrush="{StaticResource Border}"
-                                  HorizontalGridLinesBrush="#EEF2F6" Background="White" RowBackground="White"
+                        <Border Grid.Row="1" Background="{StaticResource Surface}" BorderBrush="{StaticResource Border}"
+                                BorderThickness="1" CornerRadius="12" Padding="1,4,1,1">
+                        <DataGrid x:Name="gridListeners" AutoGenerateColumns="False" IsReadOnly="True"
+                                  HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0"
+                                  HorizontalGridLinesBrush="#EEF2F6" Background="Transparent"
                                   CanUserResizeRows="False" SelectionMode="Single" FontSize="12">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Proto" Binding="{Binding Protocol}" Width="60"/>
-                                <DataGridTextColumn Header="Address" Binding="{Binding Address}" Width="180"/>
+                                <DataGridTextColumn Header="Address" Binding="{Binding Address, Converter={StaticResource Priv}}" Width="180"/>
                                 <DataGridTextColumn Header="Port" Binding="{Binding Port}" Width="70"/>
                                 <DataGridTextColumn Header="Service" Binding="{Binding Service}" Width="110"/>
                                 <DataGridTextColumn Header="Process" Binding="{Binding Process}" Width="*"/>
                                 <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="70"/>
                             </DataGrid.Columns>
                         </DataGrid>
+                        </Border>
                     </Grid>
                 </Grid>
             </TabItem>
@@ -404,6 +443,10 @@
                     </Grid.RowDefinitions>
                     <TextBlock Text="{DynamicResource S_InspIntro}" Style="{StaticResource Intro}"/>
                     <Grid Grid.Row="1" Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
                         <StackPanel Orientation="Horizontal">
                             <CheckBox x:Name="chkCapture" Content="{DynamicResource S_Capture}" IsChecked="True"
                                       Checked="chkCapture_Changed" Unchecked="chkCapture_Changed"/>
@@ -411,33 +454,39 @@
                                       Checked="chkEaves_Changed" Unchecked="chkEaves_Changed"/>
                             <Button Style="{StaticResource BtnLight}" Content="{DynamicResource S_Clear}" Click="btnClearTrace_Click" Padding="12,4"/>
                         </StackPanel>
-                        <TextBlock x:Name="txtInspStats" HorizontalAlignment="Right" VerticalAlignment="Center"
-                                   FontFamily="{StaticResource Mono}" FontSize="11.5" Foreground="{StaticResource Muted}"/>
+                        <TextBlock Grid.Column="1" x:Name="txtInspStats" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                   FontFamily="{StaticResource Mono}" FontSize="11.5" Foreground="{StaticResource Muted}"
+                                   Margin="16,0,0,0" TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                     </Grid>
                     <Border Grid.Row="2" Background="#0B1220" CornerRadius="12" Padding="4">
                         <Grid>
                             <ListBox x:Name="lstTrace" Style="{StaticResource PlainList}" VirtualizingPanel.IsVirtualizing="True">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <Grid Margin="8,3" TextElement.FontFamily="{StaticResource Mono}" TextElement.FontSize="11.5">
+                                        <!-- Two lines per record: fields on top, note and ciphertext below (readable at any width) -->
+                                        <Grid Margin="8,4" TextElement.FontFamily="{StaticResource Mono}" TextElement.FontSize="11.5">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="92"/>
                                                 <ColumnDefinition Width="20"/>
                                                 <ColumnDefinition Width="58"/>
                                                 <ColumnDefinition Width="104"/>
                                                 <ColumnDefinition Width="54"/>
-                                                <ColumnDefinition Width="74"/>
                                                 <ColumnDefinition Width="*"/>
                                             </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
                                             <TextBlock Text="{Binding Time}" Foreground="#64748B"/>
                                             <TextBlock Grid.Column="1" Text="{Binding Direction}" Foreground="{Binding Accent}" FontWeight="Bold"/>
                                             <TextBlock Grid.Column="2" Text="{Binding Kind}" Foreground="{Binding Accent}"/>
                                             <TextBlock Grid.Column="3" x:Name="inner" Text="{Binding Inner}" Foreground="#E2E8F0" FontWeight="Bold"/>
                                             <TextBlock Grid.Column="4" Text="{Binding Seq}" Foreground="#94A3B8"/>
                                             <TextBlock Grid.Column="5" Text="{Binding Bytes}" Foreground="#94A3B8"/>
-                                            <StackPanel Grid.Column="6">
-                                                <TextBlock x:Name="note" Text="{Binding Note}" Foreground="#CBD5E1" TextWrapping="Wrap"/>
-                                                <TextBlock Text="{Binding Hex}" Foreground="#475569" FontSize="10.5"/>
+                                            <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="5" Margin="0,1,0,0">
+                                                <TextBlock x:Name="note" Text="{Binding Note, Converter={StaticResource Priv}}" Foreground="#CBD5E1" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{Binding Hex}" Foreground="#475569" FontSize="10.5" TextTrimming="CharacterEllipsis"/>
                                             </StackPanel>
                                         </Grid>
                                         <DataTemplate.Triggers>
@@ -515,7 +564,7 @@
                                                 <Run Text="🛡 " /><Run Text="{Binding Defense, Mode=OneWay}"/>
                                             </TextBlock>
                                             <Border Background="#F1F5F9" CornerRadius="6" Padding="8,5" Margin="0,6,0,0">
-                                                <TextBlock Text="{Binding Evidence}" FontFamily="{StaticResource Mono}" FontSize="11.5"
+                                                <TextBlock Text="{Binding Evidence, Converter={StaticResource Priv}}" FontFamily="{StaticResource Mono}" FontSize="11.5"
                                                            Foreground="#334155" TextWrapping="Wrap"/>
                                             </Border>
                                         </StackPanel>
@@ -546,11 +595,13 @@
                     </WrapPanel>
                     <WrapPanel Grid.Row="2" Margin="0,0,0,12">
                         <TextBlock Text="{DynamicResource S_LinkTest}" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold"/>
-                        <ComboBox x:Name="cmbPeers" Width="280" Height="30" VerticalContentAlignment="Center" Margin="0,0,8,0"
+                        <ComboBox x:Name="cmbPeers" Width="280" Height="32" VerticalContentAlignment="Center" Margin="0,0,8,0"
                                   DropDownOpened="cmbPeers_DropDownOpened"/>
                         <Button Style="{StaticResource BtnSuccess}" Content="{DynamicResource S_Run}" Click="btnLinkTest_Click"/>
                     </WrapPanel>
-                    <TextBox Grid.Row="3" x:Name="txtConsole" Style="{StaticResource Console}"/>
+                    <Border Grid.Row="3" Background="#0B1220" CornerRadius="12" Padding="4">
+                        <TextBox x:Name="txtConsole" Style="{StaticResource Console}" Background="Transparent"/>
+                    </Border>
                 </Grid>
             </TabItem>
         </TabControl>

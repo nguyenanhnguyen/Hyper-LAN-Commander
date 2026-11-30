@@ -107,6 +107,76 @@ await Run("Sanitize hostile file names", async () =>
     await Task.CompletedTask;
 });
 
+await Run("Privacy mode masks addresses, MACs, IDs and names without touching other text", async () =>
+{
+    void Eq(string input, string expected)
+    {
+        string got = Privacy.Mask(input);
+        Assert(got == expected, $"'{input}' → '{got}', expected '{expected}'");
+    }
+    string sample = "192.0.2.10:18889 1A2B-3C4D-5E6F-7A8B";
+    Assert(Privacy.Mask(sample) == sample, "masking while privacy mode is off");
+
+    Privacy.SetAliasKeyForTests(new byte[32]);
+    Privacy.Set(true);
+    try
+    {
+        var alias = new System.Text.RegularExpressions.Regex(@"^(IP|MAC|ID)-[0-9A-F]{4}$");
+        string M(string s) => Privacy.Mask(s);
+
+        // Every address becomes an alias with no part of the real value; loopback and ports included.
+        foreach (string ip in new[] { "198.51.100.1", "192.0.2.226", "203.0.113.5", "127.0.0.1", "::1", "2001:db8::5e6f:7a8b" })
+            Assert(alias.IsMatch(M(ip)) && M(ip).StartsWith("IP-"), $"'{ip}' → '{M(ip)}'");
+        Eq("198.51.100.1:18889", M("198.51.100.1") + ":•••••");
+        Eq("[2001:db8::1]:8889", "[" + M("2001:db8::1") + "]:•••••");
+        Eq("answers for 192.0.2.226, 198.51.100.47.", $"answers for {M("192.0.2.226")}, {M("198.51.100.47")}.");
+        Eq("(203.0.113.5)", $"({M("203.0.113.5")})");
+        Assert(M("2001:db8::5e6f:7a8b%12") == M("2001:db8::5e6f:7a8b"), "zone index changes the alias");
+        Assert(M("192.0.2.1") == M("192.0.2.1") && M("192.0.2.1") != M("192.0.2.2"), "aliases must be stable and distinct");
+
+        // MACs: whole value, vendor part included; both separator styles map to one alias.
+        Assert(M("00-00-5E-00-53-01").StartsWith("MAC-") && M("00-00-5E-00-53-01") == M("00:00:5e:00:53:01"), "MAC alias");
+        // Fingerprints: the short and full forms of one identity share an alias.
+        Assert(M("1A2B-3C4D-5E6F-7A8B") == M("1A2B-3C4D") && M("1A2B-3C4D").StartsWith("ID-"), "fingerprint alias");
+        Assert(M("9C0D-E1F2") != M("1A2B-3C4D"), "different identities share an alias");
+        Assert(Privacy.SafetyNumber("12345 67890 13579") == "••••• ••••• •••••", "safety number");
+        Assert(Privacy.SessionId("B39C28C599CE") == "••••••", "session id");
+
+        // Values that belong to no one, and look-alikes, stay as they are.
+        foreach (string keep in new[] { "0.0.0.0", "OS 10.0.22631.1", "08:34:39.880",
+                                        "7DDC1264-7E4D-4F74-BBC0-D191987C8D0F", "AES-256-GCM", "2026-11-30", "TCP :18889" })
+            Eq(keep, keep);
+
+        // Aliases are keyed: another session key gives unrelated labels, so screenshots cannot be linked.
+        string before = M("192.0.2.1");
+        Privacy.SetAliasKeyForTests(Enumerable.Repeat((byte)7, 32).ToArray());
+        Assert(M("192.0.2.1") != before, "aliases do not change with the session key");
+
+        Privacy.RegisterNetworkName("Home-WiFi 5G");
+        Privacy.RegisterDeviceName("Alice-Laptop");
+        Eq("Wi-Fi: Home-WiFi 5G · WPA3", "Wi-Fi: •••••• · WPA3");
+        Eq("Session with Alice-Laptop", "Session with Alice-Laptop"); // device names are opt-in
+        AppSettings.Current.HideDeviceNames = true;
+        Eq("Session with Alice-Laptop", "Session with A••••");
+        Assert(Privacy.Name("Bob") == "B••••", "short name");
+
+        // Exported report: the whole document goes through the same filter.
+        var ev = new networkApp.Security.SecurityEvent(DateTime.Now, networkApp.Security.Severity.High, networkApp.Security.SecurityCategory.Arp,
+                                                       "Gateway MAC changed", "192.0.2.1 → 00-00-5E-00-53-01");
+        string report = networkApp.Security.ReportExporter.Export(Path.Combine(root, "report"), "Alice-Laptop", "1A2B-3C4D-5E6F-7A8B",
+            null, Array.Empty<networkApp.Security.HostResult>(), Array.Empty<networkApp.Security.LabResult>(), new[] { ev }, Privacy.Mask);
+        string html = File.ReadAllText(report);
+        foreach (string leak in new[] { "192.0.2.1", "00-53-01", "3C4D-5E6F", "Alice-Laptop" })
+            Assert(!html.Contains(leak), $"report leaks '{leak}'");
+    }
+    finally
+    {
+        AppSettings.Current.HideDeviceNames = false;
+        Privacy.Set(false);
+    }
+    await Task.CompletedTask;
+});
+
 // ---------------------------------------------------------------------------
 await Run("Handshake + bidirectional encrypted chat + RTT", async () =>
 {
